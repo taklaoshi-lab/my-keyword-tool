@@ -71,6 +71,11 @@ def build_naver_ai_report(
         sec = [
             "\n## 1. 핵심 지표 및 종합 판정",
             f"- **종합 추천 등급:** {eval_res.get('grade_label', '-')} ({eval_res.get('score', 0)}점 / 100점)",
+            *(
+                [f"- **한줄 판정:** {eval_res['one_line_verdict']}"]
+                if eval_res.get("one_line_verdict")
+                else []
+            ),
             f"- **월간 총 검색량:** {total_search:,}회 (PC {pc_cnt:,} / 모바일 {mo_cnt:,})",
         ]
         if vol_info:
@@ -156,3 +161,81 @@ def build_batch_ai_report(
     cols = [c for c in batch_df.columns if c != "입력순서"]
     parts.append(_df_to_markdown_table(batch_df[cols], max_rows=max_rows))
     return "\n\n".join(parts).strip()
+
+
+def build_google_ai_report(
+    keyword: str,
+    metrics: dict | None = None,
+    serp: dict | None = None,
+    naver_cmp: dict | None = None,
+    related_df: pd.DataFrame | None = None,
+    eval_res: dict | None = None,
+    include_ai_prompt: bool = True,
+) -> str:
+    """Build a clean Markdown report for Google keyword analysis & Naver comparison."""
+    parts: list[str] = []
+    if include_ai_prompt:
+        parts.append(
+            f"아래는 '{keyword}' 키워드의 구글(애드센스) 및 네이버 비교 분석 데이터입니다. "
+            "이 데이터를 바탕으로 ① 애드센스 수익성 및 진입 난이도 판단, ② 구글 SEO에 유리한 글 제목 5개, "
+            "③ 네이버 vs 구글 중 우선 공략 플랫폼과 콘텐츠 전략을 제안해 주세요.\n"
+        )
+
+    parts.append(f"# 구글 키워드 분석 리포트: {keyword} ({date.today().isoformat()})")
+
+    sec = ["\n## 1. 구글 핵심 지표 및 종합 판정"]
+    if eval_res:
+        sec.append(
+            f"- **구글·애드센스 추천 등급:** {eval_res.get('grade_label', '-')} "
+            f"({eval_res.get('score', 0)}점 / 100점 · {eval_res.get('basis_label', '')})"
+        )
+        if eval_res.get("one_line_verdict"):
+            sec.append(f"- **한줄 판정:** {eval_res['one_line_verdict']}")
+        if eval_res.get("channel_tip"):
+            sec.append(f"- **{eval_res['channel_tip']}**")
+    if metrics:
+        sec.append(f"- **구글 월간 검색량 (KR):** {metrics['search_volume']:,}회")
+        sec.append(f"- **예상 CPC:** ${metrics['cpc_usd']:.2f} (약 {metrics['cpc_krw']:,}원)")
+        sec.append(f"- **구글 광고 경쟁정도:** {metrics['competition']} (지수 {metrics['competition_index']}/100)")
+    if serp:
+        if serp.get("web_results_count") is not None:
+            sec.append(f"- **구글 웹문서 수:** {serp['web_results_count']:,}건")
+        sec.append(f"- **AI 개요(AI Overview):** {'노출' if serp.get('has_ai_overview') else '미노출'} ({serp.get('provider', '')})")
+    if eval_res and eval_res.get("reasons"):
+        sec.append("- **주요 판정 근거:**")
+        for r in eval_res["reasons"]:
+            sec.append(f"  - {r}")
+    parts.append("\n".join(sec))
+
+    if naver_cmp:
+        g_vol = int(metrics["search_volume"]) if metrics else 0
+        nv_vol = int(naver_cmp.get("search_volume", 0))
+        tot = nv_vol + g_vol
+        ratio_txt = f"네이버 {nv_vol / tot * 100:.0f}% : 구글 {g_vol / tot * 100:.0f}%" if metrics and tot > 0 else "-"
+        parts.append(
+            "\n## 2. 네이버 vs 구글 비교\n"
+            f"- **네이버 월간 검색량:** {nv_vol:,}회 (PC {naver_cmp.get('pc', 0):,} / MO {naver_cmp.get('mobile', 0):,})\n"
+            f"- **검색량 비중:** {ratio_txt}\n"
+            f"- **네이버 블로그 문서수:** {naver_cmp.get('blog_docs') if naver_cmp.get('blog_docs') is not None else '-'}"
+        )
+
+    if serp and not serp["organic_df"].empty:
+        dist_txt = ", ".join(
+            f"{r['유형']} {r['개수']}개({r['비중(%)']}%)"
+            for _, r in serp["domain_dist_df"].iterrows()
+        )
+        parts.append(
+            "\n## 3. 구글 검색 결과 TOP 10 & 도메인 분포\n"
+            f"- **도메인 유형 분포:** {dist_txt}\n\n"
+            + _df_to_markdown_table(serp["organic_df"][["순위", "제목", "도메인", "유형"]], max_rows=10)
+        )
+        if serp.get("has_ai_overview") and not serp["ai_overview_refs_df"].empty:
+            parts.append(
+                "\n### AI 개요 인용 출처\n"
+                + _df_to_markdown_table(serp["ai_overview_refs_df"][["출처", "도메인", "유형"]], max_rows=8)
+            )
+
+    if isinstance(related_df, pd.DataFrame) and not related_df.empty:
+        parts.append("\n## 4. 구글 연관 키워드 (상위 15개)\n" + _df_to_markdown_table(related_df, max_rows=15))
+
+    return "\n".join(parts).strip()

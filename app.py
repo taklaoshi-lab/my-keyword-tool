@@ -1,17 +1,47 @@
 import hmac
 import importlib
 import os
+import sys
 import threading
 import time
 import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv, set_key
 
-import services.keyword_scoring as _keyword_scoring
-importlib.reload(_keyword_scoring)
-import services.naver_ad as _naver_ad
-if not hasattr(_naver_ad, "get_keyword_volumes"):
-    importlib.reload(_naver_ad)
+_SERVICE_MODULES = (
+    "services.keyword_scoring",
+    "services.naver_ad",
+    "services.naver_autocomplete",
+    "services.naver_blog_activity",
+    "services.naver_datalab",
+    "services.naver_hub",
+    "services.naver_serp",
+    "services.google_autocomplete",
+    "services.report_formatter",
+    "services.naver_batch",
+    "services.google_dataforseo",
+    "services.google_serper",
+)
+
+
+def _sync_service_modules() -> None:
+    """Reload cached service submodules automatically when source files change."""
+    reloaded_any = False
+    for mod_name in _SERVICE_MODULES:
+        mod = sys.modules.get(mod_name)
+        if mod is None:
+            continue
+        mod_file = getattr(mod, "__file__", None)
+        if not mod_file or not os.path.exists(mod_file):
+            continue
+        mtime = os.path.getmtime(mod_file)
+        if reloaded_any or getattr(mod, "__app_loaded_mtime__", None) != mtime:
+            mod = importlib.reload(mod)
+            mod.__app_loaded_mtime__ = mtime
+            reloaded_any = True
+
+
+_sync_service_modules()
 
 from services.google_autocomplete import collect_google_autocomplete
 from services.google_dataforseo import (
@@ -24,7 +54,11 @@ from services.google_serper import (
     get_google_serp_serper,
     test_serper_connection,
 )
-from services.keyword_scoring import evaluate_keyword_opportunity, grade_keyword_row
+from services.keyword_scoring import (
+    evaluate_google_opportunity,
+    evaluate_keyword_opportunity,
+    grade_keyword_row,
+)
 from services.naver_ad import get_keyword_volumes, get_related_keywords
 from services.naver_autocomplete import collect_autocomplete_keywords
 from services.naver_batch import (
@@ -56,8 +90,16 @@ from services.naver_serp import compare_pc_mobile_serp
 from services.report_formatter import (
     REPORT_SECTION_OPTIONS,
     build_batch_ai_report,
+    build_google_ai_report,
     build_naver_ai_report,
 )
+
+for _mod_name in _SERVICE_MODULES:
+    _mod = sys.modules.get(_mod_name)
+    _mod_file = getattr(_mod, "__file__", None) if _mod is not None else None
+    if _mod is not None and _mod_file and os.path.exists(_mod_file):
+        if getattr(_mod, "__app_loaded_mtime__", None) is None:
+            _mod.__app_loaded_mtime__ = os.path.getmtime(_mod_file)
 
 ENV_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
 load_dotenv(ENV_PATH)
@@ -235,6 +277,26 @@ def _cached_blog_activity(
 @st.cache_data(ttl="10m", max_entries=64, show_spinner=False)
 def _cached_serp_layout(keyword: str) -> dict:
     return compare_pc_mobile_serp(keyword)
+
+
+@st.cache_data(ttl="1h", max_entries=64, show_spinner=False)
+def _cached_dfs_metrics(keyword: str, _login: str, _password: str) -> dict:
+    return get_google_keyword_metrics(keyword, login=_login, password=_password)
+
+
+@st.cache_data(ttl="1h", max_entries=64, show_spinner=False)
+def _cached_dfs_related(keyword: str, limit: int, _login: str, _password: str) -> pd.DataFrame:
+    return get_google_related_keywords(keyword, login=_login, password=_password, limit=limit)
+
+
+@st.cache_data(ttl="1h", max_entries=64, show_spinner=False)
+def _cached_dfs_serp(keyword: str, _login: str, _password: str) -> dict:
+    return get_google_serp_dataforseo(keyword, login=_login, password=_password)
+
+
+@st.cache_data(ttl="1h", max_entries=64, show_spinner=False)
+def _cached_serper_serp(keyword: str, _api_key: str) -> dict:
+    return get_google_serp_serper(keyword, api_key=_api_key)
 
 
 def _select_recent_keyword(kw: str) -> None:
@@ -1446,8 +1508,22 @@ with tab_naver:
                     icon=":material/verified:",
                     color=eval_res["badge_color"],
                 )
+            if eval_res.get("one_line_verdict"):
+                st.markdown(f"**한줄 판정:** {eval_res['one_line_verdict']}")
             if eval_res["reasons"]:
                 st.markdown("\n".join(f"- {reason}" for reason in eval_res["reasons"]))
+            if eval_res.get("breakdown"):
+                with st.expander("점수 산출 기준 · 항목별 배점 보기 (15단계 S+ ~ D-)", icon=":material/rule:"):
+                    st.dataframe(
+                        pd.DataFrame(eval_res["breakdown"]),
+                        hide_index=True,
+                        alt=f"{analysis['keyword']} 네이버 키워드 등급 항목별 배점 표",
+                    )
+                    st.caption(
+                        "블랙키위 공개 포화도 기준(<5% 매우 낮음 · 5~10% 낮음 · 10~30% 보통 · 30~50% 높음 · 50%+ 매우 높음)과 "
+                        "검색량·상위 최신성·모바일 섹션 배치를 합산해 15단계(S+ ~ D-)로 산출합니다. "
+                        "등급은 공략 우선순위 참고 지표이며, 실제 상위 노출은 글 품질·블로그 지수·검색 의도 일치도에 따라 달라집니다."
+                    )
 
         monthly_sat_val = (
             vol_info["estimated_30d"] / max(monthly_search_vol, 1)
@@ -1730,7 +1806,12 @@ with tab_google:
         with gc2:
             serp_mode = st.selectbox(
                 "구글 SERP 소스",
-                options=["자동 선택", "DataForSEO", "Serper.dev", "SERP 생략 (자동완성만)"],
+                options=[
+                    "자동 선택 (무료 Serper 우선)",
+                    "Serper.dev (무료 2,500회)",
+                    "DataForSEO (AI 개요 포함 · ~$0.03)",
+                    "SERP 생략 (자동완성만)",
+                ],
                 key="google_serp_mode",
             )
         with gc3:
@@ -1741,17 +1822,26 @@ with tab_google:
                 width="stretch",
             )
 
-        g_opt1, g_opt2 = st.columns(2)
+        g_opt1, g_opt2, g_opt3 = st.columns(3)
         with g_opt1:
-            include_google_related = st.toggle(
-                "구글 연관 키워드 포함 (DataForSEO)",
-                value=True,
+            include_google_vol = st.toggle(
+                "구글 검색량 · CPC 조회 (~$0.075)",
+                value=has_dfs,
                 disabled=not has_dfs,
-                key="google_include_related",
+                help="DataForSEO로 구글 월간 검색량, 애드센스 CPC, 12개월 트렌드를 조회합니다. 동일 키워드는 1시간 캐시되어 재과금되지 않습니다.",
+                key="google_include_vol",
             )
         with g_opt2:
+            include_google_related = st.toggle(
+                "구글 연관 키워드 포함 (~$0.075)",
+                value=False,
+                disabled=not has_dfs,
+                help="추가로 구글 연관 키워드와 각 CPC 표를 가져옵니다. 크레딧 절약을 위해 필요할 때만 켜세요.",
+                key="google_include_related",
+            )
+        with g_opt3:
             include_naver_cmp = st.toggle(
-                "네이버 검색량과 동시 비교",
+                "네이버 검색량과 동시 비교 (무료)",
                 value=has_naver_ad,
                 disabled=not has_naver_ad,
                 key="google_include_naver_cmp",
@@ -1768,58 +1858,58 @@ with tab_google:
             "errors": [],
         }
 
-        # 1. DataForSEO Search Volume / CPC / 12m Trend
-        if has_dfs:
+        # 1. DataForSEO Search Volume / CPC / 12m Trend (1h cached)
+        if has_dfs and include_google_vol:
             try:
                 with st.spinner("DataForSEO 구글 월간 검색량 · CPC · 12개월 트렌드 조회 중..."):
-                    g_result["metrics"] = get_google_keyword_metrics(
+                    g_result["metrics"] = _cached_dfs_metrics(
                         kw_clean,
-                        login=dfs_login,
-                        password=dfs_password,
+                        dfs_login,
+                        dfs_password,
                     )
             except Exception as exc:
                 g_result["errors"].append(f"구글 검색량/CPC 조회 오류: {exc}")
 
-            if include_google_related:
-                try:
-                    with st.spinner("DataForSEO 구글 연관 키워드 조회 중..."):
-                        g_result["related_df"] = get_google_related_keywords(
-                            kw_clean,
-                            login=dfs_login,
-                            password=dfs_password,
-                            limit=30,
-                        )
-                except Exception as exc:
-                    g_result["errors"].append(f"구글 연관 키워드 조회 오류: {exc}")
+        if has_dfs and include_google_related:
+            try:
+                with st.spinner("DataForSEO 구글 연관 키워드 조회 중..."):
+                    g_result["related_df"] = _cached_dfs_related(
+                        kw_clean,
+                        30,
+                        dfs_login,
+                        dfs_password,
+                    )
+            except Exception as exc:
+                g_result["errors"].append(f"구글 연관 키워드 조회 오류: {exc}")
 
-        # 2. Google SERP (TOP 10, Web docs, Domain distribution, AI Overview, PAA)
+        # 2. Google SERP (Prefer free Serper.dev first in auto mode to save DataForSEO credits)
         chosen_serp = None
-        if serp_mode == "자동 선택":
-            if has_dfs:
-                chosen_serp = "DataForSEO"
-            elif has_serper:
+        if serp_mode.startswith("자동 선택"):
+            if has_serper:
                 chosen_serp = "Serper.dev"
-        elif serp_mode == "DataForSEO" and has_dfs:
+            elif has_dfs:
+                chosen_serp = "DataForSEO"
+        elif serp_mode.startswith("DataForSEO") and has_dfs:
             chosen_serp = "DataForSEO"
-        elif serp_mode == "Serper.dev" and has_serper:
+        elif serp_mode.startswith("Serper.dev") and has_serper:
             chosen_serp = "Serper.dev"
 
         if chosen_serp == "DataForSEO":
             try:
                 with st.spinner("DataForSEO 구글 SERP (TOP 10 · AI 개요) 조회 중..."):
-                    g_result["serp"] = get_google_serp_dataforseo(
+                    g_result["serp"] = _cached_dfs_serp(
                         kw_clean,
-                        login=dfs_login,
-                        password=dfs_password,
+                        dfs_login,
+                        dfs_password,
                     )
             except Exception as exc:
                 g_result["errors"].append(f"DataForSEO SERP 오류: {exc}")
         elif chosen_serp == "Serper.dev":
             try:
                 with st.spinner("Serper.dev 구글 SERP (TOP 10 · 도메인 분포) 조회 중..."):
-                    g_result["serp"] = get_google_serp_serper(
+                    g_result["serp"] = _cached_serper_serp(
                         kw_clean,
-                        api_key=serper_api_key,
+                        serper_api_key,
                     )
             except Exception as exc:
                 g_result["errors"].append(f"Serper.dev SERP 오류: {exc}")
@@ -1869,7 +1959,50 @@ with tab_google:
         for err_msg in g_data["errors"]:
             st.warning(err_msg)
 
-        st.subheader(f"'{g_kw}' 구글 핵심 지표", icon=":material/language:")
+        g_eval = evaluate_google_opportunity(
+            metrics=g_metrics,
+            serp=g_serp,
+            naver_cmp=nv_cmp,
+        )
+
+        if g_eval:
+            with st.container(border=True):
+                gh_left, gh_right = st.columns([3, 1], vertical_alignment="center")
+                with gh_left:
+                    st.subheader(
+                        f"'{g_kw}' 구글 · 애드센스 종합 판정",
+                        icon=":material/stars:",
+                    )
+                with gh_right:
+                    st.badge(
+                        f"{g_eval['grade_label']} · {g_eval['score']}점",
+                        icon=":material/verified:",
+                        color=g_eval["badge_color"],
+                    )
+                st.markdown(f"**한줄 판정:** {g_eval['one_line_verdict']}")
+                if g_eval["channel_tip"]:
+                    st.badge(
+                        g_eval["channel_tip"],
+                        icon=":material/campaign:",
+                        color="blue",
+                    )
+                if g_eval["reasons"]:
+                    st.markdown("\n".join(f"- {reason}" for reason in g_eval["reasons"]))
+                st.caption(f"평가 기준: {g_eval['basis_label']}")
+                if g_eval.get("breakdown"):
+                    with st.expander("점수 산출 기준 · 항목별 배점 보기 (15단계 S+ ~ D-)", icon=":material/rule:"):
+                        st.dataframe(
+                            pd.DataFrame(g_eval["breakdown"]),
+                            hide_index=True,
+                            alt=f"{g_kw} 구글 키워드 등급 항목별 배점 표",
+                        )
+                        st.caption(
+                            "블랙키위 구글 등급 기준(검색량·웹문서량·SERP 상위 콘텐츠 유형)에 "
+                            "글로벌 SEO 지표(AI 개요 리스크·12개월 추세)와 수익형 애드센스 CPC를 결합해 15단계(S+ ~ D-)로 산출합니다. "
+                            "무료 탐색 모드(검색량·CPC 미포함)에서는 조회된 항목 비중으로 100점 환산됩니다."
+                        )
+        else:
+            st.subheader(f"'{g_kw}' 구글 핵심 지표", icon=":material/language:")
 
         web_cnt = g_serp["web_results_count"] if g_serp else None
         web_cnt_txt = f"{web_cnt:,}" if web_cnt is not None else "-"
@@ -1912,6 +2045,24 @@ with tab_google:
             border=True,
             height="stretch",
         )
+
+        with st.expander("AI에게 전달할 구글 분석 결과 복사하기 (Ctrl+V용)", icon=":material/content_copy:"):
+            g_prompt_on = st.toggle(
+                "애드센스 · 구글 SEO 전략 질문 문구 포함",
+                value=True,
+                key=f"g_ai_prompt_{g_kw}",
+            )
+            g_report_md = build_google_ai_report(
+                keyword=g_kw,
+                metrics=g_metrics,
+                serp=g_serp,
+                naver_cmp=nv_cmp,
+                related_df=g_rel_df,
+                eval_res=g_eval,
+                include_ai_prompt=g_prompt_on,
+            )
+            st.caption("오른쪽 위 **복사 아이콘(📋)**을 눌러 AI 채팅창에 `Ctrl+V`로 붙여넣으세요.")
+            st.code(g_report_md, language="markdown")
 
         # 네이버 vs 구글 동시 비교 카드
         if nv_cmp:

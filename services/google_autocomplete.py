@@ -1,5 +1,5 @@
 import time
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 import pandas as pd
 import requests
 
@@ -40,8 +40,22 @@ _COMMUNITY_DOMAINS = (
 )
 
 
+def unwrap_google_url(url: str) -> str:
+    """Unwrap Google /url?q=... redirect URLs into the real destination URL."""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    parsed = urlparse(raw)
+    if parsed.netloc.lower().endswith("google.com") and parsed.path == "/url":
+        qs = parse_qs(parsed.query)
+        target = (qs.get("q") or qs.get("url") or [None])[0]
+        if target:
+            return str(target).strip()
+    return raw
+
+
 def extract_domain(url_or_domain: str) -> str:
-    raw = (url_or_domain or "").strip()
+    raw = unwrap_google_url(url_or_domain)
     if not raw:
         return ""
     if "://" in raw:

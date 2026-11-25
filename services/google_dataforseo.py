@@ -2,7 +2,11 @@ import os
 import pandas as pd
 import requests
 
-from services.google_autocomplete import classify_domain_type, summarize_domain_distribution
+from services.google_autocomplete import (
+    classify_domain_type,
+    summarize_domain_distribution,
+    unwrap_google_url,
+)
 
 DATAFORSEO_BASE_URL = "https://api.dataforseo.com/v3"
 KR_LOCATION_CODE = 2410
@@ -193,7 +197,10 @@ def parse_dataforseo_related_response(payload: dict, limit: int = 30) -> pd.Data
 
     df = pd.DataFrame(rows, columns=["키워드", "월간검색량", "CPC($)", "예상CPC(원)", "경쟁정도", "경쟁지수"])
     if not df.empty:
-        df = df.sort_values(by=["월간검색량", "CPC($)"], ascending=[False, False]).head(limit).reset_index(drop=True)
+        df = df.sort_values(by=["월간검색량", "CPC($)"], ascending=[False, False])
+        df["_norm"] = df["키워드"].str.replace(" ", "", regex=False).str.lower()
+        df = df.drop_duplicates(subset=["_norm"], keep="first").drop(columns=["_norm"])
+        df = df.head(limit).reset_index(drop=True)
     return df
 
 
@@ -244,15 +251,18 @@ def parse_dataforseo_serp_response(payload: dict) -> dict:
     for item in items:
         itype = str(item.get("type") or "")
         if itype == "organic" and len(organic_rows) < 10:
-            url = str(item.get("url") or "")
-            domain, site_type = classify_domain_type(url or str(item.get("domain") or ""))
+            raw_url = unwrap_google_url(str(item.get("url") or ""))
+            fallback_dom = str(item.get("domain") or "").strip()
+            domain, site_type = classify_domain_type(raw_url or fallback_dom)
+            if domain == "google.com" and fallback_dom and "google.com" not in fallback_dom.lower():
+                domain, site_type = classify_domain_type(fallback_dom)
             organic_rows.append(
                 {
                     "순위": len(organic_rows) + 1,
                     "제목": str(item.get("title") or "").strip(),
                     "도메인": domain,
                     "유형": site_type,
-                    "링크": url,
+                    "링크": raw_url,
                 }
             )
         elif itype == "ai_overview":
@@ -264,7 +274,7 @@ def parse_dataforseo_serp_response(payload: dict) -> dict:
                 if isinstance(sub, dict) and sub.get("text"):
                     text_parts.append(str(sub["text"]))
                 for ref in (sub.get("references") or []) if isinstance(sub, dict) else []:
-                    ref_url = str(ref.get("url") or "")
+                    ref_url = unwrap_google_url(str(ref.get("url") or ""))
                     ref_dom, ref_type = classify_domain_type(ref_url or str(ref.get("domain") or ""))
                     ai_refs_rows.append(
                         {
@@ -275,7 +285,7 @@ def parse_dataforseo_serp_response(payload: dict) -> dict:
                         }
                     )
             for ref in item.get("references") or []:
-                ref_url = str(ref.get("url") or "")
+                ref_url = unwrap_google_url(str(ref.get("url") or ""))
                 ref_dom, ref_type = classify_domain_type(ref_url or str(ref.get("domain") or ""))
                 ai_refs_rows.append(
                     {
