@@ -64,6 +64,39 @@ def _extract_dates(items: list[dict]) -> list[date]:
     return parsed
 
 
+def _build_reliability_meta(method: str, sample_days: int) -> tuple[str, str]:
+    """Return (short_label, detailed_explanation) for 30-day volume reliability."""
+    if method == "exact":
+        return (
+            "정확 집계",
+            "최신 100건 이내에서 30일 경계를 직접 확인한 정확한 수치입니다.",
+        )
+    if method == "binary_exact":
+        return (
+            "정확 집계",
+            "최신 1,000건 이내에서 이진 탐색으로 30일 경계를 직접 확인한 정확한 수치입니다.",
+        )
+    if method == "capped_high":
+        return (
+            "당일 1,000건+ · 초고발행",
+            "오늘 하루 발행량만 네이버 API 상한(1,000건)을 넘어 월 3만 건 이상 쏟아지는 초대형 레드오션입니다.",
+        )
+    if sample_days >= 10:
+        return (
+            f"{sample_days}일 표본 · 신뢰도 높음",
+            f"최신 1,000번째 글이 {sample_days}일 전으로 표본 기간이 충분합니다 (예상 오차 ±10~20%).",
+        )
+    if sample_days >= 4:
+        return (
+            f"{sample_days}일 표본 · 신뢰도 보통",
+            f"최신 1,000번째 글이 {sample_days}일 전 기준 일평균 역산치입니다 (예상 오차 ±20~30%).",
+        )
+    return (
+        f"{max(sample_days, 1)}일 표본 · 참고용(변동 큼)",
+        f"최근 {max(sample_days, 1)}일 발행량으로 한 달을 역산해 주말·이슈에 따른 오차(±30~50%)가 클 수 있습니다. 월 수천~1만 건대 경쟁 규모 파악용으로 참고하세요.",
+    )
+
+
 def estimate_30d_blog_volume(
     keyword: str,
     client_id: str | None = None,
@@ -87,6 +120,7 @@ def estimate_30d_blog_volume(
     dates_1 = _extract_dates(items_1)
 
     if not dates_1:
+        rel_short, rel_detail = _build_reliability_meta("exact", 30)
         return {
             "estimated_30d": 0,
             "display_text": "0건 (정확)",
@@ -94,6 +128,9 @@ def estimate_30d_blog_volume(
             "daily_avg": 0.0,
             "oldest_sampled_date": "-",
             "sampled_rank": 0,
+            "sample_days": 30,
+            "reliability_label": rel_short,
+            "reliability_detail": rel_detail,
             "api_calls": api_calls,
             "total_docs": total_docs,
         }
@@ -103,6 +140,7 @@ def estimate_30d_blog_volume(
 
     # Exact count found within the first 100 posts
     if len(items_1) < 100 or oldest_p1 < cutoff_30d:
+        rel_short, rel_detail = _build_reliability_meta("exact", 30)
         return {
             "estimated_30d": in_30d_p1,
             "display_text": f"{in_30d_p1:,}건 (정확)",
@@ -110,6 +148,9 @@ def estimate_30d_blog_volume(
             "daily_avg": round(in_30d_p1 / 30.0, 1),
             "oldest_sampled_date": oldest_p1.strftime("%Y-%m-%d"),
             "sampled_rank": len(items_1),
+            "sample_days": 30,
+            "reliability_label": rel_short,
+            "reliability_detail": rel_detail,
             "api_calls": api_calls,
             "total_docs": total_docs,
         }
@@ -128,6 +169,7 @@ def estimate_30d_blog_volume(
             # More than ~1,000 posts in the last 30 days -> extrapolate from elapsed days
             if oldest_p10 >= today:
                 est = max(30000, int(round(deepest_rank / fraction_of_today * 30.0)))
+                rel_short, rel_detail = _build_reliability_meta("capped_high", 1)
                 return {
                     "estimated_30d": est,
                     "display_text": "30,000건+ (초고발행)",
@@ -135,13 +177,18 @@ def estimate_30d_blog_volume(
                     "daily_avg": round(deepest_rank / fraction_of_today, 1),
                     "oldest_sampled_date": oldest_p10.strftime("%Y-%m-%d"),
                     "sampled_rank": deepest_rank,
+                    "sample_days": 1,
+                    "reliability_label": rel_short,
+                    "reliability_detail": rel_detail,
                     "api_calls": api_calls,
                     "total_docs": total_docs,
                 }
 
+            span_days_int = max(1, (today - oldest_p10).days + 1)
             elapsed_days = (today - oldest_p10).days + fraction_of_today
             daily_avg = deepest_rank / elapsed_days
             est = int(round(daily_avg * 30.0))
+            rel_short, rel_detail = _build_reliability_meta("extrapolated", span_days_int)
             return {
                 "estimated_30d": est,
                 "display_text": f"약 {est:,}건 (추정)",
@@ -149,6 +196,9 @@ def estimate_30d_blog_volume(
                 "daily_avg": round(daily_avg, 1),
                 "oldest_sampled_date": oldest_p10.strftime("%Y-%m-%d"),
                 "sampled_rank": deepest_rank,
+                "sample_days": span_days_int,
+                "reliability_label": rel_short,
+                "reliability_detail": rel_detail,
                 "api_calls": api_calls,
                 "total_docs": total_docs,
             }
@@ -187,6 +237,7 @@ def estimate_30d_blog_volume(
             lo = mid + 1
 
     exact_count = (boundary_page - 1) * 100 + boundary_in_30d
+    rel_short, rel_detail = _build_reliability_meta("binary_exact", 30)
     return {
         "estimated_30d": exact_count,
         "display_text": f"{exact_count:,}건 (정확)",
@@ -194,6 +245,9 @@ def estimate_30d_blog_volume(
         "daily_avg": round(exact_count / 30.0, 1),
         "oldest_sampled_date": boundary_oldest.strftime("%Y-%m-%d"),
         "sampled_rank": boundary_page * 100,
+        "sample_days": 30,
+        "reliability_label": rel_short,
+        "reliability_detail": rel_detail,
         "api_calls": api_calls,
         "total_docs": total_docs,
     }

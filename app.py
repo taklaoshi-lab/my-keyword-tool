@@ -53,6 +53,11 @@ from services.naver_hub import (
     test_ncp_connection,
 )
 from services.naver_serp import compare_pc_mobile_serp
+from services.report_formatter import (
+    REPORT_SECTION_OPTIONS,
+    build_batch_ai_report,
+    build_naver_ai_report,
+)
 
 ENV_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
 load_dotenv(ENV_PATH)
@@ -448,6 +453,86 @@ with st.sidebar:
 
 
 @st.fragment
+def render_ai_copy_section(
+    main_keyword: str,
+    main_row: dict,
+    eval_res: dict,
+    vol_info: dict | None,
+    fresh_info: dict | None,
+    serp_info: dict | None,
+    related_df: pd.DataFrame,
+) -> None:
+    with st.expander("AI에게 전달할 분석 결과 복사하기 (Ctrl+V용)", icon=":material/content_copy:"):
+        st.caption(
+            "원하는 항목만 골라 정리된 마크다운 텍스트를 생성합니다. "
+            "아래 코드 상자 오른쪽 위의 **복사 아이콘(📋)**을 누른 뒤 AI 채팅창에 `Ctrl+V`로 붙여넣으세요."
+        )
+
+        c_pre, c_prm = st.columns([2, 1.5], vertical_alignment="bottom")
+        with c_pre:
+            preset = (
+                st.segmented_control(
+                    "복사 범위 선택",
+                    ["핵심 요약만", "전체 리포트", "직접 선택"],
+                    default="핵심 요약만",
+                    key=f"ai_copy_preset_{main_keyword}",
+                )
+                or "핵심 요약만"
+            )
+        with c_prm:
+            include_prompt = st.toggle(
+                "AI 블로그 공략 질문 문구 포함",
+                value=True,
+                key=f"ai_copy_prompt_{main_keyword}",
+            )
+
+        if preset == "핵심 요약만":
+            chosen_sections = [
+                "핵심 지표 & 종합 판정",
+                "통합검색 섹션 배치 (PC·모바일)",
+            ]
+        elif preset == "전체 리포트":
+            chosen_sections = list(REPORT_SECTION_OPTIONS)
+        else:
+            chosen_sections = (
+                st.pills(
+                    "포함할 분석 항목 선택",
+                    REPORT_SECTION_OPTIONS,
+                    selection_mode="multi",
+                    default=REPORT_SECTION_OPTIONS[:3],
+                    key=f"ai_copy_pills_{main_keyword}",
+                )
+                or []
+            )
+
+        if not chosen_sections:
+            st.info("복사할 항목을 1개 이상 선택해주세요.")
+            return
+
+        ac_df_for_report: pd.DataFrame | None = None
+        if "네이버 자동완성 키워드" in chosen_sections:
+            try:
+                ac_df_for_report = _cached_autocomplete(main_keyword, False)
+            except Exception:
+                ac_df_for_report = None
+
+        report_text = build_naver_ai_report(
+            keyword=main_keyword,
+            main_row=main_row,
+            eval_res=eval_res,
+            selected_sections=chosen_sections,
+            vol_info=vol_info,
+            fresh_info=fresh_info,
+            serp_info=serp_info,
+            related_df=related_df,
+            autocomplete_df=ac_df_for_report,
+            include_ai_prompt=include_prompt,
+        )
+
+        st.code(report_text, language="markdown")
+
+
+@st.fragment
 def render_top_blogs_section(
     main_keyword: str,
     vol: dict | None,
@@ -458,14 +543,10 @@ def render_top_blogs_section(
     with st.container(border=True):
         st.subheader("상위 노출 블로그 TOP 10 (정확도순)", icon=":material/article:")
         if vol:
-            method_desc = {
-                "exact": "최신 100건 이내 30일 경계 정확 집계",
-                "binary_exact": "최신 1,000건 이내 이진 탐색 정확 집계",
-                "extrapolated": f"최신 {vol['sampled_rank']:,}번째 글({vol['oldest_sampled_date']}) 기준 일평균 역산 추정",
-                "capped_high": "당일 발행량만 1,000건 이상 (초고발행 키워드)",
-            }.get(vol["method"], "")
+            rel_detail = vol.get("reliability_detail") or ""
             st.caption(
-                f"30일 발행량 산출 방식: {method_desc} (블로그 API {vol['api_calls'] + 1}회 호출)"
+                f"30일 발행량 신뢰도 안내: **{vol.get('reliability_label', '')}** — "
+                f"{rel_detail} (블로그 API {vol['api_calls'] + 1}회 호출)"
             )
         st.dataframe(
             fresh["top_df"],
@@ -1066,6 +1147,20 @@ def render_batch_results_section(
             key="batch_csv_dl",
         )
 
+        with st.expander("AI에게 전달할 일괄 분석 결과 복사하기 (Ctrl+V용)", icon=":material/content_copy:"):
+            batch_prompt_on = st.toggle(
+                "AI TOP 3 추천 질문 문구 포함",
+                value=True,
+                key="batch_ai_prompt_toggle",
+            )
+            batch_report = build_batch_ai_report(
+                sorted_df,
+                include_ai_prompt=batch_prompt_on,
+                max_rows=30,
+            )
+            st.caption("오른쪽 위 **복사 아이콘(📋)**을 눌러 AI 채팅창에 `Ctrl+V`로 붙여넣으세요.")
+            st.code(batch_report, language="markdown")
+
     with st.container(border=True):
         st.subheader("선택 키워드 검색어 트렌드 비교 (최대 5개)", icon=":material/show_chart:")
         st.caption("일괄 분석한 키워드 중 최대 5개를 골라 최근 1년 월간 검색 추이를 한 그래프에서 비교합니다.")
@@ -1242,14 +1337,34 @@ with tab_naver:
             if df.empty:
                 st.warning("조회된 키워드 데이터가 없습니다.")
             else:
-                target_df = df.head(int(top_n)).copy()
+                clean_input = keyword.replace(" ", "").strip()
+                norm_series = df["키워드"].astype(str).str.replace(" ", "", regex=False).str.lower()
+                exact_mask = norm_series == clean_input.lower()
+                exact_df = df[exact_mask].head(1).copy()
+                other_df = df[~exact_mask].head(max(int(top_n) - 1, 0)).copy()
+
+                if exact_df.empty:
+                    exact_df = pd.DataFrame(
+                        [
+                            {
+                                "키워드": clean_input,
+                                "PC검색량": 0,
+                                "모바일검색량": 0,
+                                "총검색량": 0,
+                                "경쟁정도": "-",
+                            }
+                        ]
+                    )
+
+                target_df = pd.concat([exact_df, other_df], ignore_index=True)
                 doc_counts = []
                 progress = st.progress(0, text="블로그 문서수 수집 중...")
 
                 for idx, kw in enumerate(target_df["키워드"]):
+                    query_kw = keyword.strip() if idx == 0 else kw
                     doc_counts.append(
                         get_blog_doc_count(
-                            kw,
+                            query_kw,
                             client_id=ncp_client_id,
                             client_secret=ncp_client_secret,
                             endpoint_url=ncp_blog_url,
@@ -1269,15 +1384,12 @@ with tab_naver:
                     for _, r in target_df.iterrows()
                 ]
 
-                clean_input = keyword.replace(" ", "")
-                main_row = target_df[target_df["키워드"] == clean_input]
-                if main_row.empty:
-                    main_row = target_df.iloc[[0]]
+                main_row_dict = target_df.iloc[0].to_dict()
 
                 payload = {
                     "keyword": keyword.strip(),
                     "clean_input": clean_input,
-                    "main_row": main_row.iloc[0].to_dict(),
+                    "main_row": main_row_dict,
                     "target_df": target_df,
                 }
                 st.session_state["naver_analysis"] = payload
@@ -1327,7 +1439,7 @@ with tab_naver:
         with st.container(border=True):
             h_left, h_right = st.columns([3, 1], vertical_alignment="center")
             with h_left:
-                st.subheader(f"'{m['키워드']}' 핵심 지표 및 종합 판정", icon=":material/stars:")
+                st.subheader(f"'{analysis['keyword']}' 핵심 지표 및 종합 판정", icon=":material/stars:")
             with h_right:
                 st.badge(
                     f"{eval_res['grade_label']} · {eval_res['score']}점",
@@ -1361,8 +1473,19 @@ with tab_naver:
         r1c2.metric(
             "최근 30일 발행량",
             vol_info["display_text"] if vol_info else "-",
-            f"일평균 약 {vol_info['daily_avg']:,.1f}건" if vol_info else "조회 실패",
+            (
+                f"일평균 약 {vol_info['daily_avg']:,.1f}건 · {vol_info.get('reliability_label', '')}"
+                if vol_info
+                else "조회 실패"
+            ),
             delta_color="off",
+            help=(
+                "네이버 API는 날짜순 최대 1,000건까지 조회됩니다.\n"
+                "• 1,000건 이하: (정확) 실제 발행량 직접 집계\n"
+                "• 10~29일 표본 (추정): 신뢰도 높음 (±10~20%)\n"
+                "• 1~3일 표본 (추정): 단기 변동 큼 (경쟁 규모 참고용)\n"
+                "• 당일 1,000건+: (초고발행) 월 3만 건 이상 레드오션"
+            ),
             border=True,
             height="stretch",
         )
@@ -1424,6 +1547,22 @@ with tab_naver:
             delta_color="off",
             border=True,
             height="stretch",
+        )
+
+        if vol_info and vol_info.get("reliability_detail"):
+            st.caption(
+                f"30일 발행량 신뢰도 ({vol_info.get('reliability_label', '')}): "
+                f"{vol_info['reliability_detail']}"
+            )
+
+        render_ai_copy_section(
+            main_keyword=analysis["keyword"],
+            main_row=m,
+            eval_res=eval_res,
+            vol_info=vol_info,
+            fresh_info=fresh_info,
+            serp_info=serp_info,
+            related_df=target_df,
         )
 
         render_top_blogs_section(

@@ -20,10 +20,10 @@
 ## 2단계: 내 PC 프로젝트 파일 올리기
 
 ### 방법 A (터미널로 한 번에 올리기 — 추천)
-프로젝트 폴더(`C:\Users\TAK\Desktop\my-keyword-tool`)에서 PowerShell을 열고 아래 명령어를 순서대로 입력합니다. (`.gitignore` 덕분에 `.env`와 `.venv`는 자동으로 제외됩니다.)
+프로젝트 폴더(`C:\Users\TAK\Desktop\MyApps\my-keyword-tool`)에서 PowerShell을 열고 아래 명령어를 순서대로 입력합니다. (`.gitignore` 덕분에 `.env`와 `.venv`는 자동으로 제외됩니다.)
 
 ```powershell
-cd C:\Users\TAK\Desktop\my-keyword-tool
+cd C:\Users\TAK\Desktop\MyApps\my-keyword-tool
 git init
 git add .
 git status
