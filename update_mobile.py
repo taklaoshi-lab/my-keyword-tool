@@ -71,7 +71,13 @@ def main() -> int:
         print(f"[오류] 커밋 실패:\n{commit_res.stdout}\n{commit_res.stderr}")
         return 1
 
-    print("[2/2] GitHub로 업로드 중... (모바일 자동 반영)")
+    print("[2/3] 원격(GitHub) 최신 상태와 동기화 중...")
+    pull_res = run_git("pull", "--rebase", "origin", "main")
+    if pull_res.returncode != 0:
+        print(f"[오류] 원격 동기화 실패:\n{pull_res.stdout}\n{pull_res.stderr}")
+        return 1
+
+    print("[3/3] GitHub로 업로드 중... (모바일 자동 반영)")
     push_res = subprocess.run(["git", "push", "origin", "main"], cwd=PROJECT_DIR)
     if push_res.returncode != 0:
         print("\n[오류] GitHub 업로드에 실패했습니다. 인터넷 연결 또는 로그인 상태를 확인해주세요.")
