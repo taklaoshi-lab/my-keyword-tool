@@ -2,6 +2,7 @@ import os
 import requests
 
 DEFAULT_BLOG_SEARCH_URL = "https://naverapihub.apigw.ntruss.com/search/v1/blog"
+DEFAULT_CAFE_SEARCH_URL = "https://naverapihub.apigw.ntruss.com/search/v1/cafearticle"
 
 
 def _validate_ncp_credentials(client_id: str, client_secret: str) -> list[str]:
@@ -149,3 +150,84 @@ def get_blog_doc_count(
         raise RuntimeError(_format_api_error(response.status_code, response.text))
 
     return int(response.json().get("total", 0))
+
+
+def get_cafe_doc_count(
+    keyword: str,
+    client_id: str | None = None,
+    client_secret: str | None = None,
+    endpoint_url: str | None = None,
+) -> int | None:
+    """Return total Naver Cafe document count via NCP API if Cafe Search is enabled, else None."""
+    cid = (client_id or os.getenv("NCP_CLIENT_ID") or "").strip()
+    csec = (client_secret or os.getenv("NCP_CLIENT_SECRET") or "").strip()
+    url = (endpoint_url or os.getenv("NCP_CAFE_SEARCH_URL") or DEFAULT_CAFE_SEARCH_URL).strip()
+
+    if not all([cid, csec]):
+        return None
+
+    headers = {
+        "X-NCP-APIGW-API-KEY-ID": cid,
+        "X-NCP-APIGW-API-KEY": csec,
+    }
+    params = {
+        "query": keyword,
+        "display": 1,
+    }
+
+    try:
+        response = requests.get(url, headers=headers, params=params, timeout=12)
+        if response.status_code == 200:
+            return int(response.json().get("total", 0))
+    except requests.RequestException:
+        return None
+    return None
+
+
+def test_ncp_cafe_connection(
+    client_id: str | None = None,
+    client_secret: str | None = None,
+    endpoint_url: str | None = None,
+) -> dict:
+    """Test whether NCP NAVER API HUB Cafe Article Search API is enabled on this Application."""
+    cid = (client_id or os.getenv("NCP_CLIENT_ID") or "").strip()
+    csec = (client_secret or os.getenv("NCP_CLIENT_SECRET") or "").strip()
+    url = (endpoint_url or os.getenv("NCP_CAFE_SEARCH_URL") or DEFAULT_CAFE_SEARCH_URL).strip()
+
+    if not all([cid, csec]):
+        return {"ok": False, "message": "NCP Client ID와 Client Secret을 먼저 입력해주세요."}
+
+    try:
+        response = requests.get(
+            url,
+            headers={
+                "X-NCP-APIGW-API-KEY-ID": cid,
+                "X-NCP-APIGW-API-KEY": csec,
+            },
+            params={"query": "테스트", "display": 1},
+            timeout=15,
+        )
+    except requests.RequestException as exc:
+        return {"ok": False, "message": f"네트워크 연결 오류: {exc}"}
+
+    if response.status_code == 200:
+        total = int(response.json().get("total", 0))
+        return {
+            "ok": True,
+            "message": f"NCP 카페글 검색 API 연결 성공! ('테스트' 카페 누적 문서수 {total:,}건 확인)",
+        }
+
+    if response.status_code == 401 and "활성화되어 있지 않습니다" in response.text:
+        return {
+            "ok": False,
+            "message": (
+                "현재 NCP Application에 '카페글 검색' API가 꺼져 있습니다. "
+                "NCP 콘솔 → NAVER API HUB → Application → [변경]에서 "
+                "**검색 > 카페글** 체크박스를 켜고 저장하면 자동으로 카페 누적 문서수가 연동됩니다."
+            ),
+        }
+
+    return {
+        "ok": False,
+        "message": f"NCP 카페글 검색 API 오류 ({response.status_code}): {response.text[:250]}",
+    }

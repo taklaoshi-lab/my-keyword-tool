@@ -1,7 +1,12 @@
 @echo off
-chcp 65001 > nul
 cd /d "%~dp0"
 
+if exist "%~dp0.venv\Scripts\pythonw.exe" if exist "%~dp0launcher.pyw" (
+    start "" "%~dp0.venv\Scripts\pythonw.exe" "%~dp0launcher.pyw"
+    exit /b 0
+)
+
+chcp 65001 > nul
 echo ==========================================
 echo   나만의 키워드 분석기 실행 준비 중...
 echo ==========================================
@@ -19,10 +24,14 @@ if not exist ".venv" (
     call .venv\Scripts\activate.bat
     python -m pip install --upgrade pip >nul 2>nul
     pip install -r requirements.txt
-) else (
-    call .venv\Scripts\activate.bat
 )
 
+if exist "%~dp0.venv\Scripts\pythonw.exe" if exist "%~dp0launcher.pyw" (
+    start "" "%~dp0.venv\Scripts\pythonw.exe" "%~dp0launcher.pyw"
+    exit /b 0
+)
+
+call .venv\Scripts\activate.bat
 echo [2/2] 브라우저에서 키워드 분석기를 실행합니다...
 echo (종료하려면 이 검은 창을 닫으세요)
 streamlit run app.py

@@ -9,9 +9,18 @@ PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
 PORT = 8501
 APP_URL = f"http://localhost:{PORT}"
 HEALTH_URL = f"http://127.0.0.1:{PORT}/_stcore/health"
-PYTHONW_EXE = os.path.join(PROJECT_DIR, ".venv", "Scripts", "pythonw.exe")
+PORTABLE_PYTHONW = os.path.join(PROJECT_DIR, "python_runtime", "pythonw.exe")
+PORTABLE_PYTHON = os.path.join(PROJECT_DIR, "python_runtime", "python.exe")
+VENV_PYTHONW = os.path.join(PROJECT_DIR, ".venv", "Scripts", "pythonw.exe")
 APP_PATH = os.path.join(PROJECT_DIR, "app.py")
 LOG_PATH = os.path.join(PROJECT_DIR, "launcher.log")
+
+
+def _resolve_python_bin() -> str:
+    for candidate in (PORTABLE_PYTHONW, PORTABLE_PYTHON, VENV_PYTHONW):
+        if os.path.exists(candidate):
+            return candidate
+    return sys.executable
 
 
 def is_server_running() -> bool:
@@ -27,7 +36,7 @@ def main() -> None:
         webbrowser.open(APP_URL)
         return
 
-    python_bin = PYTHONW_EXE if os.path.exists(PYTHONW_EXE) else sys.executable
+    python_bin = _resolve_python_bin()
     creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
     with open(LOG_PATH, "w", encoding="utf-8") as log_file:

@@ -18,6 +18,12 @@ launcher.log
 *.log
 *.lnk
 
+# Local keyword history database & portable build artifacts
+data/
+dist_portable/
+release/
+build/
+
 # OS / IDE files
 .DS_Store
 Thumbs.db

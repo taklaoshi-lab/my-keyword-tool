@@ -40,6 +40,7 @@ def grade_keyword_row(
     monthly_search: int,
     doc_count: int,
     est_30d: int | None = None,
+    ad_competition: str | None = None,
 ) -> str:
     """Fast per-row keyword opportunity grade (15-tier S+ ~ D-) for Naver tables."""
     if monthly_search <= 10:
@@ -57,7 +58,7 @@ def grade_keyword_row(
     else:
         demand_pts = 11
 
-    # Cumulative saturation score (0-35)
+    # Cumulative saturation score (0-35) with absolute document-volume competition cap
     cum_sat = doc_count / max(monthly_search, 1)
     if cum_sat <= 1.0:
         cum_pts = 35
@@ -71,6 +72,13 @@ def grade_keyword_row(
         cum_pts = 7
     else:
         cum_pts = 2
+
+    if doc_count >= 500_000:
+        cum_pts = min(cum_pts, 2)
+    elif doc_count >= 100_000:
+        cum_pts = min(cum_pts, 7)
+    elif doc_count >= 30_000:
+        cum_pts = min(cum_pts, 14)
 
     # 30-day monthly saturation score (0-30), aligned with BlackKiwi saturation benchmarks
     # (<5% 매우 낮음, 5~10% 낮음, 10~30% 보통, 30~50% 높음, 50~100% 매우 높음, 100%+ 과포화)
@@ -92,8 +100,32 @@ def grade_keyword_row(
     else:
         total = int(round((demand_pts + cum_pts) / 70.0 * 100.0))
 
+    if (ad_competition or "").strip() == "높음":
+        if doc_count >= 100_000:
+            total -= 12
+        elif doc_count >= 30_000:
+            total -= 7
+        else:
+            total -= 3
+
+    total = max(0, min(100, total))
     _, label, _ = _grade_from_score(total)
     return label
+
+
+def classify_saturation_tier(sat_pct: float) -> tuple[str, str]:
+    """Return (korean_tier_label, badge_color) matching BlackKiwi monthly saturation bands."""
+    if sat_pct < 5.0:
+        return "매우 낮음", "green"
+    if sat_pct < 10.0:
+        return "낮음", "green"
+    if sat_pct < 30.0:
+        return "보통", "blue"
+    if sat_pct < 50.0:
+        return "높음", "orange"
+    if sat_pct < 100.0:
+        return "매우 높음", "red"
+    return "과포화", "red"
 
 
 def evaluate_keyword_opportunity(
@@ -102,6 +134,8 @@ def evaluate_keyword_opportunity(
     vol_info: dict | None = None,
     fresh_info: dict | None = None,
     serp_info: dict | None = None,
+    cafe_info: dict | None = None,
+    ad_competition: str | None = None,
 ) -> dict:
     """Compute comprehensive 0-100 Naver keyword opportunity score (15-tier S+ ~ D-)."""
     reasons: list[str] = []
@@ -138,44 +172,57 @@ def evaluate_keyword_opportunity(
         }
     )
 
-    # 2. Monthly publishing saturation (max 25, aligned with BlackKiwi: <5%, <10%, <30%, <50%, >=50%, >=100%)
-    if vol_info:
-        est_30d = int(vol_info.get("estimated_30d", 0))
-        m_sat = est_30d / max(monthly_search, 1)
+    # 2. Monthly publishing saturation (max 25, Blog + Cafe combined like BlackKiwi!)
+    if vol_info or cafe_info:
+        blog_30d = int(vol_info.get("estimated_30d", 0)) if vol_info else 0
+        cafe_30d = int(cafe_info.get("estimated_30d", 0)) if cafe_info else 0
+        combined_30d = blog_30d + cafe_30d
+
+        b_pct = blog_30d / max(monthly_search, 1) * 100.0
+        c_pct = cafe_30d / max(monthly_search, 1) * 100.0
+        m_sat = combined_30d / max(monthly_search, 1)
         m_pct = m_sat * 100.0
+
+        scope_label = "블로그+카페" if (vol_info and cafe_info) else ("블로그" if vol_info else "카페")
+        measure_txt = (
+            f"전체 {m_pct:.1f}% (블로그 {b_pct:.1f}% + 카페 {c_pct:.1f}%)"
+            if (vol_info and cafe_info)
+            else f"{m_pct:.1f}%"
+        )
+
         if m_sat < 0.05:
             m_pts = 25
             m_note = "매우 낮음 (<5%)"
-            reasons.append(f"월간 발행 포화도 {m_sat:.2f} ({m_pct:.1f}%) — 매우 낮음 구간으로 블루오션입니다.")
+            reasons.append(f"월간 콘텐츠 포화도({scope_label}) {m_pct:.1f}% — 매우 낮음 구간으로 블루오션입니다.")
         elif m_sat < 0.10:
             m_pts = 22
             m_note = "낮음 (5~10%)"
-            reasons.append(f"월간 발행 포화도 {m_sat:.2f} ({m_pct:.1f}%) — 낮음 구간으로 신규 글 진입이 유리합니다.")
+            reasons.append(f"월간 콘텐츠 포화도({scope_label}) {m_pct:.1f}% — 낮음 구간으로 신규 진입이 유리합니다.")
         elif m_sat < 0.30:
             m_pts = 16
             m_note = "보통 (10~30%)"
-            reasons.append(f"월간 발행 포화도 {m_sat:.2f} ({m_pct:.0f}%) — 보통 수준의 경쟁입니다.")
+            reasons.append(f"월간 콘텐츠 포화도({scope_label}) {m_pct:.1f}% — 보통 수준의 경쟁입니다.")
         elif m_sat < 0.50:
             m_pts = 9
             m_note = "높음 (30~50%)"
-            reasons.append(f"월간 발행 포화도 {m_sat:.2f} ({m_pct:.0f}%) — 높음 구간으로 경쟁이 치열합니다.")
+            reasons.append(f"월간 콘텐츠 포화도({scope_label}) {m_pct:.1f}% — 높음 구간으로 경쟁이 치열합니다.")
         elif m_sat < 1.00:
             m_pts = 4
             m_note = "매우 높음 (50~100%)"
             reasons.append(
-                f"월간 발행 포화도 {m_sat:.2f} ({m_pct:.0f}%) — 매우 높음 구간이라 차별화된 세부 키워드 전략이 필요합니다."
+                f"월간 콘텐츠 포화도({scope_label}) {m_pct:.1f}% — 매우 높음 구간이라 세부 키워드 우회가 필요합니다."
             )
         else:
             m_pts = 1
             m_note = "과포화 (100%+)"
             reasons.append(
-                f"월간 발행 포화도 {m_sat:.2f} ({m_pct:.0f}%)로 검색량보다 신규 발행량이 더 많은 과포화 상태입니다. 세부 키워드 우회를 추천합니다."
+                f"월간 콘텐츠 포화도({scope_label}) {m_pct:.1f}%로 검색량보다 신규 발행량이 더 많은 과포화 상태입니다."
             )
         breakdown.append(
             {
-                "평가 항목": "월간 발행 포화도 (30일÷검색량)",
+                "평가 항목": f"월간 콘텐츠 포화도 ({scope_label})",
                 "획득/배점": f"{m_pts} / 25",
-                "측정값": f"{m_pct:.1f}%",
+                "측정값": measure_txt,
                 "판정": m_note,
             }
         )
@@ -183,14 +230,14 @@ def evaluate_keyword_opportunity(
         m_pts = 10
         breakdown.append(
             {
-                "평가 항목": "월간 발행 포화도 (30일÷검색량)",
+                "평가 항목": "월간 콘텐츠 포화도 (블로그+카페)",
                 "획득/배점": "10 / 25",
                 "측정값": "미조회",
                 "판정": "기본값 적용",
             }
         )
 
-    # 3. Cumulative saturation (max 20)
+    # 3. Cumulative saturation (max 20) + absolute cumulative doc-volume competition cap
     cum_sat = doc_count / max(monthly_search, 1)
     if cum_sat <= 1.0:
         cum_pts, cum_note = 20, "매우 낮음 (≤1)"
@@ -203,24 +250,36 @@ def evaluate_keyword_opportunity(
     else:
         cum_pts, cum_note = 1, "매우 높음 (50+)"
 
+    if doc_count >= 500_000 and cum_pts > 2:
+        cum_pts, cum_note = 2, "초대형 누적 문서 (50만건+)"
+    elif doc_count >= 100_000 and cum_pts > 5:
+        cum_pts, cum_note = 5, "대형 누적 문서 (10만건+)"
+    elif doc_count >= 30_000 and cum_pts > 10:
+        cum_pts, cum_note = 10, "누적 문서 많음 (3만건+)"
+
     breakdown.append(
         {
-            "평가 항목": "누적 포화도 (문서수÷검색량)",
+            "평가 항목": "누적 포화도 · 문서 규모",
             "획득/배점": f"{cum_pts} / 20",
             "측정값": f"{cum_sat:.2f} ({doc_count:,}건)",
             "판정": cum_note,
         }
     )
 
-    # 4. Top-10 blog freshness (max 15)
+    is_heavy_commercial = (ad_competition or "").strip() == "높음" and doc_count >= 100_000
+
+    # 4. Top-10 blog freshness (max 15; capped on heavy commercial keywords where shops post daily)
     if fresh_info and fresh_info.get("count", 0) > 0:
         ratio_30 = float(fresh_info.get("within_30d_ratio", 0.0))
         avg_age = float(fresh_info.get("avg_age_days", 999.0))
         if ratio_30 >= 50.0 or avg_age <= 45.0:
-            fresh_pts, fresh_note = 15, "신규 글 진입 매우 활발"
-            reasons.append(f"상위 10개 중 30일 내 글이 {ratio_30:.0f}%로 최신 글 노출 기회가 높습니다.")
+            if is_heavy_commercial:
+                fresh_pts, fresh_note = 8, "최신글 활발 (대형 상업 키워드 가점 제한)"
+            else:
+                fresh_pts, fresh_note = 15, "신규 글 진입 매우 활발"
+                reasons.append(f"상위 10개 중 30일 내 글이 {ratio_30:.0f}%로 최신 글 노출 기회가 높습니다.")
         elif float(fresh_info.get("within_90d_ratio", 0.0)) >= 50.0 or avg_age <= 150.0:
-            fresh_pts, fresh_note = 10, "신규·기존 글 혼재"
+            fresh_pts, fresh_note = 8 if is_heavy_commercial else 10, "신규·기존 글 혼재"
         else:
             fresh_pts, fresh_note = 4, "기존 고권위 글 고정"
             reasons.append(f"상위 10개 평균 경과일이 {avg_age:.0f}일로 기존 고권위 글이 고정된 편입니다.")
@@ -243,25 +302,44 @@ def evaluate_keyword_opportunity(
             }
         )
 
-    # 5. Mobile SERP blog visibility (max 15)
+    # 5. Mobile SERP blog visibility (max 15) + Commercial/SERP crowding realism adjustment
+    commercial_penalty = 0
+    penalty_notes: list[str] = []
+
     if serp_info and isinstance(serp_info.get("mobile"), dict):
         mo = serp_info["mobile"]
         mo_rank = mo.get("first_blog_rank")
+        mo_has_shop = bool(mo.get("has_shopping"))
+        mo_has_place = bool(mo.get("has_place"))
+        mo_ad_cnt = int(mo.get("ad_count", 0))
+
         if mo_rank is not None and mo_rank <= 2:
             serp_pts, serp_note = 15, f"모바일 {mo_rank}번째 (최상단)"
             reasons.append(f"모바일 통합검색 {mo_rank}번째에 블로그/UGC가 바로 노출되어 클릭 효율이 높습니다.")
         elif mo_rank is not None and mo_rank <= 4:
             serp_pts, serp_note = 11, f"모바일 {mo_rank}번째 (상단)"
             reasons.append(f"모바일 통합검색 {mo_rank}번째에 블로그/UGC가 노출됩니다.")
+            if mo_rank == 4 and (mo_has_shop or mo_has_place):
+                commercial_penalty -= 4
+                penalty_notes.append("상단 쇼핑·플레이스 배치")
         elif mo_rank is not None and mo_rank <= 6:
-            serp_pts, serp_note = 6, f"모바일 {mo_rank}번째 (중단)"
+            serp_pts, serp_note = 6, f"모바일 {mo_rank}번째 (중하단)"
+            commercial_penalty -= 10
+            penalty_notes.append(f"모바일 {mo_rank}번째 지연 노출")
             if mo.get("has_smartblock"):
                 reasons.append(f"모바일 {mo_rank}번째 노출 — 상단 경쟁을 피해 스마트블록 주제 공략을 추천합니다.")
             else:
                 reasons.append(f"모바일 {mo_rank}번째 노출로 상단에 광고·플레이스·쇼핑이 먼저 배치되어 있습니다.")
         else:
             serp_pts, serp_note = 2, "하위 노출/미노출"
+            commercial_penalty -= 14
+            penalty_notes.append("블로그 하위권/미노출")
             reasons.append("모바일 통합검색에서 블로그 노출 순위가 하위권이므로 세부 롱테일 키워드 우회가 유리합니다.")
+
+        if mo_has_shop and mo_ad_cnt >= 2 and (mo_rank is None or mo_rank >= 5):
+            commercial_penalty -= 6
+            penalty_notes.append("상단 브랜드광고·파워링크·쇼핑 점령")
+
         breakdown.append(
             {
                 "평가 항목": "모바일 블로그 섹션 배치",
@@ -281,7 +359,39 @@ def evaluate_keyword_opportunity(
             }
         )
 
-    total_score = max(0, min(100, demand_pts + m_pts + cum_pts + fresh_pts + serp_pts))
+    if (ad_competition or "").strip() == "높음":
+        if doc_count >= 30_000:
+            commercial_penalty -= 5
+            penalty_notes.append("광고경쟁 높음 + 대형 문서")
+        else:
+            commercial_penalty -= 2
+            penalty_notes.append("광고경쟁 높음")
+
+    if cafe_info and vol_info:
+        blog_30 = int(vol_info.get("estimated_30d", 0))
+        cafe_30 = int(cafe_info.get("estimated_30d", 0))
+        if cafe_30 >= 20 and cafe_30 >= max(blog_30 * 2, 1):
+            reasons.append(
+                f"최근 30일 카페 발행량({cafe_info.get('display_text', f'{cafe_30:,}건')})이 블로그({blog_30:,}건)보다 많아 카페·커뮤니티 중심 대화 키워드입니다."
+            )
+
+    commercial_penalty = max(-25, commercial_penalty)
+    if commercial_penalty < 0:
+        breakdown.append(
+            {
+                "평가 항목": "상단 노출 · 상업 경쟁 보정",
+                "획득/배점": f"{commercial_penalty}점",
+                "측정값": " · ".join(penalty_notes),
+                "판정": "실제 블로그 클릭 난이도 반영",
+            }
+        )
+        if commercial_penalty <= -12:
+            reasons.insert(
+                0,
+                "상단에 브랜드광고·쇼핑·클립 등이 먼저 배치되고 상업 경쟁이 높아 실제 블로그 클릭 유입이 제한적입니다.",
+            )
+
+    total_score = max(0, min(100, demand_pts + m_pts + cum_pts + fresh_pts + serp_pts + commercial_penalty))
     grade_code, grade_label, badge_color = _grade_from_score(total_score)
     tier = grade_code[0]
 

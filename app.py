@@ -15,8 +15,10 @@ _SERVICE_MODULES = (
     "services.naver_blog_activity",
     "services.naver_datalab",
     "services.naver_hub",
+    "services.naver_cafe_activity",
     "services.naver_serp",
     "services.google_autocomplete",
+    "services.history_store",
     "services.report_formatter",
     "services.naver_batch",
     "services.google_dataforseo",
@@ -54,7 +56,18 @@ from services.google_serper import (
     get_google_serp_serper,
     test_serper_connection,
 )
+from services.history_store import (
+    delete_history_entry,
+    export_history_json,
+    get_history_detail,
+    get_history_stats,
+    import_history_json,
+    list_history,
+    prune_history,
+    save_history_entry,
+)
 from services.keyword_scoring import (
+    classify_saturation_tier,
     evaluate_google_opportunity,
     evaluate_keyword_opportunity,
     grade_keyword_row,
@@ -70,6 +83,7 @@ from services.naver_blog_activity import (
     analyze_top_blog_freshness,
     estimate_30d_blog_volume,
 )
+from services.naver_cafe_activity import analyze_naver_cafe_activity
 from services.naver_datalab import (
     DEVICE_MAP,
     GENDER_MAP,
@@ -84,6 +98,7 @@ from services.naver_datalab import (
 from services.naver_hub import (
     DEFAULT_BLOG_SEARCH_URL,
     get_blog_doc_count,
+    test_ncp_cafe_connection,
     test_ncp_connection,
 )
 from services.naver_serp import compare_pc_mobile_serp
@@ -113,12 +128,17 @@ st.set_page_config(
 
 
 def _get_config(key: str, default: str = "") -> str:
-    """Read configuration from Streamlit Cloud secrets first, then fall back to local .env."""
+    """Read configuration from Streamlit Cloud secrets (top-level or 1-level section), then fall back to local .env."""
     try:
         if key in st.secrets:
             val = st.secrets[key]
             if val is not None:
                 return str(val).strip()
+        for sec_val in st.secrets.values():
+            if hasattr(sec_val, "get") and key in sec_val:
+                val = sec_val[key]
+                if val is not None:
+                    return str(val).strip()
     except Exception:
         pass
     return (os.getenv(key) or default).strip()
@@ -279,6 +299,19 @@ def _cached_serp_layout(keyword: str) -> dict:
     return compare_pc_mobile_serp(keyword)
 
 
+@st.cache_data(ttl="10m", max_entries=64, show_spinner=False)
+def _cached_cafe_activity(
+    keyword: str,
+    _client_id: str,
+    _client_secret: str,
+) -> dict:
+    return analyze_naver_cafe_activity(
+        keyword=keyword,
+        client_id=_client_id,
+        client_secret=_client_secret,
+    )
+
+
 @st.cache_data(ttl="1h", max_entries=64, show_spinner=False)
 def _cached_dfs_metrics(keyword: str, _login: str, _password: str) -> dict:
     return get_google_keyword_metrics(keyword, login=_login, password=_password)
@@ -418,9 +451,16 @@ with st.sidebar:
         )
 
     if _IS_CLOUD:
-        st.caption(
-            "클라우드 배포 모드: 영구 API 키는 Streamlit Cloud의 `Settings > Secrets`에서 관리됩니다."
-        )
+        if not _naver_keys_ready:
+            st.warning(
+                "모바일 화면에서 직접 입력한 키는 새로고침 시 초기화됩니다. "
+                "Streamlit Cloud의 **App Settings → Secrets**에 한 번만 저장해 두면 앞으로 자동 로그인됩니다.",
+                icon=":material/info:",
+            )
+        else:
+            st.caption(
+                "클라우드 배포 모드: 영구 API 키는 Streamlit Cloud의 `Settings > Secrets`에서 자동 로드됩니다."
+            )
     else:
         if st.button(
             "모든 API 키 저장하기",
@@ -444,6 +484,49 @@ with st.sidebar:
             st.toast(".env 파일에 API 키가 저장되었습니다.", icon=":material/check_circle:")
             st.success(".env 파일에 저장되었습니다.")
 
+        with st.expander("모바일(Cloud) 영구 키 복사 (PC 전용)", icon=":material/smartphone:", expanded=False):
+            st.caption(
+                "아래 버튼으로 내 PC에 저장된 키를 Streamlit Cloud용 형식으로 한 번에 복사해 "
+                "`share.streamlit.io → 내 앱 → Settings → Secrets`에 붙여넣으면 모바일에서 매번 입력하지 않아도 됩니다."
+            )
+            mobile_pw = st.text_input(
+                "모바일 접속 비밀번호 (선택 · 권장)",
+                value=_get_config("APP_PASSWORD"),
+                type="password",
+                placeholder="원하는 비밀번호 (비워두면 잠금 없음)",
+                autocomplete="new-password",
+                key="mobile_secrets_pw_input",
+            )
+            show_secrets_toml = st.toggle(
+                "복사용 Secrets 코드 표시",
+                value=False,
+                key="show_mobile_secrets_toml",
+            )
+            if show_secrets_toml:
+                def _toml_q(v: str) -> str:
+                    return v.strip().replace("\\", "\\\\").replace('"', '\\"')
+
+                toml_lines = []
+                if mobile_pw.strip():
+                    toml_lines.append(f'APP_PASSWORD = "{_toml_q(mobile_pw)}"')
+                else:
+                    toml_lines.append('# APP_PASSWORD = "원하는_접속비밀번호"')
+                toml_lines.extend(
+                    [
+                        f'NAVER_AD_CUSTOMER_ID = "{_toml_q(ad_customer_id)}"',
+                        f'NAVER_AD_ACCESS_LICENSE = "{_toml_q(ad_access_license)}"',
+                        f'NAVER_AD_SECRET_KEY = "{_toml_q(ad_secret_key)}"',
+                        f'NCP_CLIENT_ID = "{_toml_q(ncp_client_id)}"',
+                        f'NCP_CLIENT_SECRET = "{_toml_q(ncp_client_secret)}"',
+                        f'NCP_BLOG_SEARCH_URL = "{_toml_q(ncp_blog_url)}"',
+                        f'DATAFORSEO_LOGIN = "{_toml_q(dfs_login)}"',
+                        f'DATAFORSEO_PASSWORD = "{_toml_q(dfs_password)}"',
+                        f'SERPER_API_KEY = "{_toml_q(serper_api_key)}"',
+                    ]
+                )
+                st.caption("오른쪽 위 **복사 아이콘(📋)** 클릭 후 Streamlit Cloud `Settings → Secrets`에 `Ctrl+V` → `Save` 하세요.")
+                st.code("\n".join(toml_lines), language="toml")
+
     with st.expander("API 연결 테스트", icon=":material/network_check:", expanded=False):
         if st.button(
             "NCP 블로그 API 테스트",
@@ -463,6 +546,22 @@ with st.sidebar:
                 st.success(diag["message"])
             else:
                 st.error(diag["message"])
+
+        if st.button(
+            "NCP 카페글 API 테스트",
+            icon=":material/forum:",
+            width="stretch",
+            key="test_ncp_cafe_btn",
+        ):
+            with st.spinner("NCP 카페글 검색 API 활성화 여부 확인 중..."):
+                c_diag = test_ncp_cafe_connection(
+                    client_id=ncp_client_id,
+                    client_secret=ncp_client_secret,
+                )
+            if c_diag["ok"]:
+                st.success(c_diag["message"])
+            else:
+                st.warning(c_diag["message"])
 
         if st.button(
             "DataForSEO 연결 · 잔액 테스트",
@@ -523,6 +622,7 @@ def render_ai_copy_section(
     fresh_info: dict | None,
     serp_info: dict | None,
     related_df: pd.DataFrame,
+    cafe_info: dict | None = None,
 ) -> None:
     with st.expander("AI에게 전달할 분석 결과 복사하기 (Ctrl+V용)", icon=":material/content_copy:"):
         st.caption(
@@ -588,10 +688,111 @@ def render_ai_copy_section(
             serp_info=serp_info,
             related_df=related_df,
             autocomplete_df=ac_df_for_report,
+            cafe_info=cafe_info,
             include_ai_prompt=include_prompt,
         )
 
         st.code(report_text, language="markdown")
+
+
+def render_blog_cafe_comparison_card(
+    main_keyword: str,
+    monthly_search_vol: int,
+    vol_info: dict | None,
+    cafe_info: dict | None,
+) -> None:
+    """Render BlackKiwi-style Blog vs Cafe vs Total monthly publishing volume and saturation index."""
+    if not vol_info and not cafe_info:
+        return
+
+    b_30d = int(vol_info["estimated_30d"]) if vol_info else 0
+    c_30d = int(cafe_info["estimated_30d"]) if cafe_info else 0
+    total_30d = b_30d + c_30d
+    denom = max(monthly_search_vol, 1)
+
+    b_sat_pct = b_30d / denom * 100.0
+    c_sat_pct = c_30d / denom * 100.0
+    t_sat_pct = total_30d / denom * 100.0
+
+    b_tier, _ = classify_saturation_tier(b_sat_pct)
+    c_tier, _ = classify_saturation_tier(c_sat_pct)
+    t_tier, _ = classify_saturation_tier(t_sat_pct)
+
+    col_left, col_right = st.columns(2)
+    with col_left:
+        with st.container(border=True):
+            st.markdown("**:material/edit_note: 월간 콘텐츠 발행량 (최근 30일 · 블로그 + 카페)**")
+            v1, v2, v3 = st.columns(3)
+            v1.metric(
+                "블로그",
+                f"{b_30d:,}건" if vol_info else "-",
+                vol_info.get("reliability_label", "") if vol_info else "조회 실패",
+                delta_color="off",
+                border=True,
+                height="stretch",
+            )
+            v2.metric(
+                "네이버 카페",
+                f"{c_30d:,}건" if cafe_info else "-",
+                cafe_info.get("reliability_label", "") if cafe_info else "조회 실패",
+                delta_color="off",
+                border=True,
+                height="stretch",
+            )
+            v3.metric(
+                "전체 합계",
+                f"{total_30d:,}건",
+                f"블로그 {round(b_30d / max(total_30d, 1) * 100)}% · 카페 {round(c_30d / max(total_30d, 1) * 100)}%"
+                if total_30d > 0
+                else "발행량 0건",
+                delta_color="off",
+                border=True,
+                height="stretch",
+            )
+            if cafe_info:
+                extra_docs = (
+                    f" · 카페 누적 문서수 {int(cafe_info['total_docs']):,}건"
+                    if cafe_info.get("total_docs") is not None
+                    else ""
+                )
+                st.caption(
+                    f"카페 30일 집계 (네이버 검색 노출 기준): {cafe_info['display_text']} "
+                    f"(일평균 약 {cafe_info['daily_avg']:,.1f}건{extra_docs}) — "
+                    f"{cafe_info['reliability_detail']} "
+                    "(중고거래 대량 매물·비공개 카페글은 네이버 검색에서 제외되어 블랙키위와 차이가 날 수 있습니다.)"
+                )
+
+    with col_right:
+        with st.container(border=True):
+            st.markdown("**:material/pie_chart: 콘텐츠 포화 지수 (월간 발행량 ÷ 검색량)**")
+            s1, s2, s3 = st.columns(3)
+            s1.metric(
+                "블로그 포화도",
+                f"{b_sat_pct:.2f}%" if vol_info else "-",
+                b_tier if vol_info else "-",
+                delta_color="off",
+                border=True,
+                height="stretch",
+            )
+            s2.metric(
+                "카페 포화도",
+                f"{c_sat_pct:.2f}%" if cafe_info else "-",
+                c_tier if cafe_info else "-",
+                delta_color="off",
+                border=True,
+                height="stretch",
+            )
+            s3.metric(
+                "전체 포화도",
+                f"{t_sat_pct:.2f}%",
+                t_tier,
+                delta_color="off",
+                border=True,
+                height="stretch",
+            )
+            st.caption(
+                "블랙키위 기준: 5% 미만 매우 낮음 · 5~10% 낮음 · 10~30% 보통 · 30~50% 높음 · 50%+ 매우 높음"
+            )
 
 
 @st.fragment
@@ -599,27 +800,58 @@ def render_top_blogs_section(
     main_keyword: str,
     vol: dict | None,
     fresh: dict | None,
+    cafe: dict | None = None,
 ) -> None:
-    if not fresh or fresh["top_df"].empty:
+    has_blog = bool(fresh and not fresh["top_df"].empty)
+    has_cafe = bool(cafe and not cafe["top_df"].empty)
+    if not has_blog and not has_cafe:
         return
     with st.container(border=True):
-        st.subheader("상위 노출 블로그 TOP 10 (정확도순)", icon=":material/article:")
-        if vol:
-            rel_detail = vol.get("reliability_detail") or ""
-            st.caption(
-                f"30일 발행량 신뢰도 안내: **{vol.get('reliability_label', '')}** — "
-                f"{rel_detail} (블로그 API {vol['api_calls'] + 1}회 호출)"
-            )
-        st.dataframe(
-            fresh["top_df"],
-            hide_index=True,
-            alt=f"{main_keyword} 네이버 블로그 정확도순 상위 10개 최신성 분석 표",
-            column_config={
-                "순위": st.column_config.NumberColumn(format="%d"),
-                "경과일": st.column_config.NumberColumn(format="%d일"),
-                "링크": st.column_config.LinkColumn("원문", display_text="열기"),
-            },
+        st.subheader("상위 노출 콘텐츠 TOP 10 (블로그 · 카페)", icon=":material/article:")
+        tab_top_blog, tab_top_cafe = st.tabs(
+            [
+                ":material/article: 블로그 TOP 10 (정확도순)",
+                ":material/forum: 네이버 카페 TOP 10 (최근 30일)",
+            ]
         )
+        with tab_top_blog:
+            if has_blog and fresh is not None:
+                if vol:
+                    rel_detail = vol.get("reliability_detail") or ""
+                    st.caption(
+                        f"블로그 30일 발행량 신뢰도: **{vol.get('reliability_label', '')}** — "
+                        f"{rel_detail} (블로그 API {vol['api_calls'] + 1}회 호출)"
+                    )
+                st.dataframe(
+                    fresh["top_df"],
+                    hide_index=True,
+                    alt=f"{main_keyword} 네이버 블로그 정확도순 상위 10개 최신성 분석 표",
+                    column_config={
+                        "순위": st.column_config.NumberColumn(format="%d"),
+                        "경과일": st.column_config.NumberColumn(format="%d일"),
+                        "링크": st.column_config.LinkColumn("원문", display_text="열기"),
+                    },
+                )
+            else:
+                st.caption("상위 노출 블로그 데이터가 없습니다.")
+
+        with tab_top_cafe:
+            if has_cafe and cafe is not None:
+                st.caption(
+                    f"카페 30일 발행량: **{cafe.get('display_text', '-')}** "
+                    f"({cafe.get('reliability_label', '')}) — {cafe.get('reliability_detail', '')}"
+                )
+                st.dataframe(
+                    cafe["top_df"],
+                    hide_index=True,
+                    alt=f"{main_keyword} 네이버 카페 최근 30일 상위 10개 게시글 표",
+                    column_config={
+                        "순위": st.column_config.NumberColumn(format="%d"),
+                        "링크": st.column_config.LinkColumn("원문", display_text="열기"),
+                    },
+                )
+            else:
+                st.caption("최근 30일 내 검색된 네이버 카페글이 없습니다.")
 
 
 @st.fragment
@@ -1337,11 +1569,12 @@ def render_google_autocomplete_section(google_keyword: str) -> None:
 # --- 메인 화면 ---
 st.title("키워드 분석 대시보드", icon=":material/analytics:")
 
-tab_naver, tab_batch, tab_google = st.tabs(
+tab_naver, tab_batch, tab_google, tab_history = st.tabs(
     [
         ":material/search: 네이버 키워드 분석",
         ":material/playlist_play: 다중 키워드 일괄 분석",
         ":material/language: 구글 키워드 분석 · 비교",
+        ":material/history: 조사 기록 · 로그",
     ]
 )
 
@@ -1361,7 +1594,7 @@ with tab_naver:
                 max_value=50,
                 value=15,
                 step=5,
-                help="월간 검색량 상위 N개 연관 키워드의 블로그 누적 문서수와 포화도를 조회합니다. 개수가 클수록 더 많은 키워드를 비교하지만 조회 시간이 조금 더 걸립니다.",
+                help="상위 N개 연관 키워드의 블로그 누적 문서수와 포화도를 조회합니다. 개수가 클수록 더 많은 키워드를 비교하지만 조회 시간이 조금 더 걸립니다.",
                 key="naver_top_n",
             )
         with col3:
@@ -1371,6 +1604,12 @@ with tab_naver:
                 icon=":material/search:",
                 width="stretch",
             )
+        prioritize_longtail = st.toggle(
+            "입력어 포함 세부 키워드 우선 조회 (블랙키위 방식)",
+            value=True,
+            help="켜면 '구찌 지갑 여성·남성·수선'처럼 입력한 키워드가 포함된 세부 롱테일 키워드의 문서수를 우선 조회합니다. 끄면 광범위 연관 키워드(검색량순)를 조회합니다.",
+            key="naver_prioritize_longtail",
+        )
 
     recent_map: dict = st.session_state["recent_analyses"]
     if recent_map:
@@ -1400,10 +1639,27 @@ with tab_naver:
                 st.warning("조회된 키워드 데이터가 없습니다.")
             else:
                 clean_input = keyword.replace(" ", "").strip()
+                input_tokens = [tok.lower() for tok in keyword.strip().split() if tok.strip()]
                 norm_series = df["키워드"].astype(str).str.replace(" ", "", regex=False).str.lower()
                 exact_mask = norm_series == clean_input.lower()
+                contains_mask = norm_series.apply(
+                    lambda s: all(tok in s for tok in input_tokens) if input_tokens else False
+                )
+
+                all_related_df = df.copy()
+                all_related_df["세부포함"] = contains_mask
+
                 exact_df = df[exact_mask].head(1).copy()
-                other_df = df[~exact_mask].head(max(int(top_n) - 1, 0)).copy()
+                rem_needed = max(int(top_n) - 1, 0)
+                if prioritize_longtail:
+                    lt_df = df[(~exact_mask) & contains_mask].head(rem_needed).copy()
+                    if len(lt_df) < rem_needed:
+                        fill_df = df[(~exact_mask) & (~contains_mask)].head(rem_needed - len(lt_df)).copy()
+                        other_df = pd.concat([lt_df, fill_df], ignore_index=True)
+                    else:
+                        other_df = lt_df
+                else:
+                    other_df = df[~exact_mask].head(rem_needed).copy()
 
                 if exact_df.empty:
                     exact_df = pd.DataFrame(
@@ -1442,7 +1698,11 @@ with tab_naver:
                     target_df["블로그문서수"] / target_df["총검색량"].replace(0, 1)
                 ).round(2)
                 target_df["추천등급"] = [
-                    grade_keyword_row(int(r["총검색량"]), int(r["블로그문서수"]))
+                    grade_keyword_row(
+                        int(r["총검색량"]),
+                        int(r["블로그문서수"]),
+                        ad_competition=str(r.get("경쟁정도", "")),
+                    )
                     for _, r in target_df.iterrows()
                 ]
 
@@ -1453,6 +1713,7 @@ with tab_naver:
                     "clean_input": clean_input,
                     "main_row": main_row_dict,
                     "target_df": target_df,
+                    "all_related_df": all_related_df,
                 }
                 st.session_state["naver_analysis"] = payload
                 st.session_state["recent_analyses"][keyword.strip()] = payload
@@ -1469,24 +1730,63 @@ with tab_naver:
 
         vol_info: dict | None = None
         fresh_info: dict | None = None
+        cafe_info: dict | None = None
         serp_info: dict | None = None
 
-        try:
-            with st.spinner("최근 30일 발행량 및 상위 노출 최신성 조회 중..."):
-                vol_info, fresh_info = _cached_blog_activity(
-                    analysis["keyword"],
-                    ncp_blog_url,
-                    ncp_client_id,
-                    ncp_client_secret,
+        restored_at = analysis.get("restored_at")
+        if restored_at:
+            rc1, rc2 = st.columns([3.2, 1], vertical_alignment="center")
+            with rc1:
+                st.info(
+                    f"**{restored_at}** 에 저장된 조사 기록을 보고 있습니다. (API 재호출 없음)",
+                    icon=":material/history:",
                 )
-        except Exception as exc:
-            st.warning(f"최근 30일 발행량·최신성 조회 중 오류가 발생했습니다: {exc}")
+            with rc2:
+                if st.button(
+                    "최신 데이터로 다시 조회",
+                    icon=":material/refresh:",
+                    width="stretch",
+                    key=f"refresh_restored_naver_{clean_input}",
+                ):
+                    analysis.pop("restored_at", None)
+                    analysis.pop("restored_vol_info", None)
+                    analysis.pop("restored_fresh_info", None)
+                    analysis.pop("restored_cafe_info", None)
+                    analysis.pop("restored_serp_info", None)
+                    analysis["history_saved"] = False
+                    st.rerun()
 
-        try:
-            with st.spinner("PC · 모바일 통합검색 섹션 배치 분석 중..."):
-                serp_info = _cached_serp_layout(analysis["keyword"])
-        except Exception:
-            serp_info = None
+            vol_info = analysis.get("restored_vol_info")
+            fresh_info = analysis.get("restored_fresh_info")
+            cafe_info = analysis.get("restored_cafe_info")
+            serp_info = analysis.get("restored_serp_info")
+        else:
+            try:
+                with st.spinner("최근 30일 블로그 발행량 및 상위 노출 최신성 조회 중..."):
+                    vol_info, fresh_info = _cached_blog_activity(
+                        analysis["keyword"],
+                        ncp_blog_url,
+                        ncp_client_id,
+                        ncp_client_secret,
+                    )
+            except Exception as exc:
+                st.warning(f"최근 30일 블로그 발행량·최신성 조회 중 오류가 발생했습니다: {exc}")
+
+            try:
+                with st.spinner("최근 30일 네이버 카페 발행량 및 상위 카페글 조회 중..."):
+                    cafe_info = _cached_cafe_activity(
+                        analysis["keyword"],
+                        ncp_client_id,
+                        ncp_client_secret,
+                    )
+            except Exception:
+                cafe_info = None
+
+            try:
+                with st.spinner("PC · 모바일 통합검색 섹션 배치 분석 중..."):
+                    serp_info = _cached_serp_layout(analysis["keyword"])
+            except Exception:
+                serp_info = None
 
         monthly_search_vol = int(m["총검색량"])
         eval_res = evaluate_keyword_opportunity(
@@ -1495,7 +1795,48 @@ with tab_naver:
             vol_info=vol_info,
             fresh_info=fresh_info,
             serp_info=serp_info,
+            cafe_info=cafe_info,
+            ad_competition=str(m.get("경쟁정도", "")),
         )
+
+        # Auto-save freshly executed Naver analysis to permanent SQLite history (once per run)
+        if not analysis.get("history_saved"):
+            try:
+                b30 = int(vol_info["estimated_30d"]) if vol_info else None
+                c30 = int(cafe_info["estimated_30d"]) if cafe_info else None
+                comb_30 = (b30 or 0) + (c30 or 0)
+                sat_pct_val = (
+                    round(comb_30 / max(monthly_search_vol, 1) * 100.0, 2)
+                    if (b30 is not None or c30 is not None)
+                    else None
+                )
+                save_history_entry(
+                    mode="naver",
+                    keyword=analysis["keyword"],
+                    monthly_search=monthly_search_vol,
+                    blog_30d=b30,
+                    cafe_30d=c30,
+                    doc_count=int(m["블로그문서수"]),
+                    saturation_pct=sat_pct_val,
+                    grade=str(eval_res.get("grade_label", "-")),
+                    score=int(eval_res.get("score", 0)),
+                    verdict=str(eval_res.get("one_line_verdict", "")),
+                    payload={
+                        "keyword": analysis["keyword"],
+                        "clean_input": clean_input,
+                        "main_row": m,
+                        "target_df": target_df,
+                        "all_related_df": analysis.get("all_related_df"),
+                        "vol_info": vol_info,
+                        "fresh_info": fresh_info,
+                        "cafe_info": cafe_info,
+                        "serp_info": serp_info,
+                        "eval_res": eval_res,
+                    },
+                )
+                analysis["history_saved"] = True
+            except Exception:
+                pass
 
         # 종합 공략 판정 배너
         with st.container(border=True):
@@ -1583,11 +1924,16 @@ with tab_naver:
         )
 
         # 2행: 블로그 누적 문서수 | 누적 포화도 | 상위 10개 최신 글 비중 | 상위 10개 평균 경과일
+        cafe_total_docs = cafe_info.get("total_docs") if cafe_info else None
         r2c1, r2c2, r2c3, r2c4 = st.columns(4)
         r2c1.metric(
             "블로그 누적 문서수",
             f"{m['블로그문서수']:,}",
-            "전체 기간 누적",
+            (
+                f"카페 누적 {int(cafe_total_docs):,}건"
+                if cafe_total_docs is not None
+                else "전체 기간 누적"
+            ),
             delta_color="off",
             border=True,
             height="stretch",
@@ -1631,6 +1977,13 @@ with tab_naver:
                 f"{vol_info['reliability_detail']}"
             )
 
+        render_blog_cafe_comparison_card(
+            main_keyword=analysis["keyword"],
+            monthly_search_vol=monthly_search_vol,
+            vol_info=vol_info,
+            cafe_info=cafe_info,
+        )
+
         render_ai_copy_section(
             main_keyword=analysis["keyword"],
             main_row=m,
@@ -1639,12 +1992,14 @@ with tab_naver:
             fresh_info=fresh_info,
             serp_info=serp_info,
             related_df=target_df,
+            cafe_info=cafe_info,
         )
 
         render_top_blogs_section(
             main_keyword=analysis["keyword"],
             vol=vol_info,
             fresh=fresh_info,
+            cafe=cafe_info,
         )
 
         render_serp_section(main_keyword=analysis["keyword"], serp=serp_info)
@@ -1672,31 +2027,77 @@ with tab_naver:
         )
 
         with st.container(border=True):
+            all_rel_df = analysis.get("all_related_df")
             st.subheader(
-                f"연관 키워드 분석 (상위 {len(target_df)}개)",
+                f"연관 키워드 분석 (문서수 분석 {len(target_df)}개)",
                 icon=":material/table_chart:",
             )
-            st.dataframe(
-                target_df,
-                hide_index=True,
-                alt="연관 키워드별 검색량, 블로그 문서수, 포화도, 광고 경쟁정도 및 추천등급 표",
-                column_config={
+            rel_view = (
+                st.segmented_control(
+                    "연관 키워드 보기 방식",
+                    [
+                        "문서수 분석 표 (상위 N개)",
+                        "입력어 포함 세부 키워드만",
+                        "광범위 연관 키워드 전체",
+                    ],
+                    default="문서수 분석 표 (상위 N개)",
+                    key=f"rel_view_mode_{clean_input}",
+                )
+                or "문서수 분석 표 (상위 N개)"
+            )
+
+            if rel_view == "문서수 분석 표 (상위 N개)":
+                display_rel_df = target_df
+            elif rel_view == "입력어 포함 세부 키워드만":
+                if isinstance(all_rel_df, pd.DataFrame) and not all_rel_df.empty and "세부포함" in all_rel_df.columns:
+                    sub_lt = all_rel_df[all_rel_df["세부포함"]].drop(columns=["세부포함"]).copy()
+                    # Attach already-fetched blog doc counts/grades where available
+                    doc_lookup = target_df[["키워드", "블로그문서수", "포화도", "추천등급"]].drop_duplicates("키워드")
+                    display_rel_df = sub_lt.merge(doc_lookup, on="키워드", how="left")
+                else:
+                    toks = [t.lower() for t in analysis["keyword"].split() if t.strip()]
+                    display_rel_df = target_df[
+                        target_df["키워드"].astype(str).str.replace(" ", "", regex=False).str.lower().apply(
+                            lambda s: all(t in s for t in toks)
+                        )
+                    ].copy()
+            else:
+                if isinstance(all_rel_df, pd.DataFrame) and not all_rel_df.empty:
+                    sub_all = all_rel_df.drop(columns=["세부포함"], errors="ignore").copy()
+                    doc_lookup = target_df[["키워드", "블로그문서수", "포화도", "추천등급"]].drop_duplicates("키워드")
+                    display_rel_df = sub_all.merge(doc_lookup, on="키워드", how="left")
+                else:
+                    display_rel_df = target_df
+
+            if display_rel_df.empty:
+                st.info("입력어를 모두 포함한 연관 키워드가 없습니다. '문서수 분석 표' 또는 '광범위 연관 키워드 전체'를 확인해 주세요.")
+            else:
+                st.caption(f"현재 표시: **{len(display_rel_df):,}개** 키워드")
+                rel_col_cfg: dict = {
                     "PC검색량": st.column_config.NumberColumn(format="%d"),
                     "모바일검색량": st.column_config.NumberColumn(format="%d"),
                     "총검색량": st.column_config.NumberColumn(format="%d"),
-                    "블로그문서수": st.column_config.NumberColumn(format="%d"),
-                    "포화도": st.column_config.NumberColumn(format="%.2f"),
-                },
-            )
+                }
+                if "블로그문서수" in display_rel_df.columns:
+                    rel_col_cfg["블로그문서수"] = st.column_config.NumberColumn(format="%d")
+                if "포화도" in display_rel_df.columns:
+                    rel_col_cfg["포화도"] = st.column_config.NumberColumn(format="%.2f")
 
-            csv_data = target_df.to_csv(index=False).encode("utf-8-sig")
-            st.download_button(
-                label="CSV 다운로드",
-                data=csv_data,
-                file_name=f"naver_keyword_{clean_input}.csv",
-                mime="text/csv",
-                icon=":material/download:",
-            )
+                st.dataframe(
+                    display_rel_df,
+                    hide_index=True,
+                    alt="연관 키워드별 검색량, 블로그 문서수, 포화도, 광고 경쟁정도 및 추천등급 표",
+                    column_config=rel_col_cfg,
+                )
+
+                csv_data = display_rel_df.to_csv(index=False).encode("utf-8-sig")
+                st.download_button(
+                    label="현재 표 CSV 다운로드",
+                    data=csv_data,
+                    file_name=f"naver_keyword_{clean_input}.csv",
+                    mime="text/csv",
+                    icon=":material/download:",
+                )
 
 with tab_batch:
     st.caption(
@@ -1758,6 +2159,28 @@ with tab_batch:
                     "include_30d": batch_include_30d,
                 }
                 st.session_state["batch_trend_df"] = None
+                try:
+                    batch_label = (
+                        f"{kw_list[0]} 외 {len(kw_list) - 1}건"
+                        if len(kw_list) > 1
+                        else kw_list[0]
+                    )
+                    top_vol = int(batch_df["총검색량"].max()) if "총검색량" in batch_df.columns and not batch_df.empty else None
+                    top_grade = str(batch_df["추천등급"].iloc[0]) if "추천등급" in batch_df.columns and not batch_df.empty else "-"
+                    save_history_entry(
+                        mode="batch",
+                        keyword=batch_label,
+                        monthly_search=top_vol,
+                        grade=top_grade,
+                        verdict=f"총 {len(batch_df)}개 키워드 일괄 비교 분석",
+                        payload={
+                            "df": batch_df,
+                            "include_30d": batch_include_30d,
+                            "keywords": kw_list,
+                        },
+                    )
+                except Exception:
+                    pass
             except Exception as exc:
                 st.error(f"일괄 분석 중 오류가 발생했습니다: {exc}")
 
@@ -1947,9 +2370,45 @@ with tab_google:
                 g_result["errors"].append(f"네이버 비교 조회 오류: {exc}")
 
         st.session_state["google_analysis"] = g_result
+        try:
+            g_eval_save = evaluate_google_opportunity(
+                metrics=g_result["metrics"],
+                serp=g_result["serp"],
+                naver_cmp=g_result["naver_cmp"],
+            )
+            save_history_entry(
+                mode="google",
+                keyword=kw_clean,
+                monthly_search=(
+                    int(g_result["metrics"]["search_volume"])
+                    if g_result["metrics"]
+                    else None
+                ),
+                doc_count=(
+                    int(g_result["serp"]["web_results_count"])
+                    if g_result["serp"] and g_result["serp"].get("web_results_count") is not None
+                    else None
+                ),
+                cpc_usd=(
+                    float(g_result["metrics"]["cpc_usd"])
+                    if g_result["metrics"]
+                    else None
+                ),
+                grade=str(g_eval_save["grade_label"]) if g_eval_save else "-",
+                score=int(g_eval_save["score"]) if g_eval_save else None,
+                verdict=str(g_eval_save["one_line_verdict"]) if g_eval_save else "구글 자동완성 조회",
+                payload=g_result,
+            )
+        except Exception:
+            pass
 
     g_data = st.session_state.get("google_analysis")
     if g_data:
+        if g_data.get("restored_at"):
+            st.info(
+                f"**{g_data['restored_at']}** 에 저장된 구글 조사 기록을 불러왔습니다. (DataForSEO 크레딧 추가 차감 없음)",
+                icon=":material/history:",
+            )
         g_kw = g_data["keyword"]
         g_metrics = g_data["metrics"]
         g_serp = g_data["serp"]
@@ -2247,3 +2706,566 @@ with tab_google:
 
         # 무료 구글 자동완성 키워드 수집
         render_google_autocomplete_section(g_kw)
+
+with tab_history:
+    h_stats = get_history_stats()
+    st.caption(
+        "네이버·일괄분석·구글에서 조회한 모든 키워드와 분석 결과가 로컬 SQLite DB(`data/keyword_history.db`)에 **자동으로 영구 저장**됩니다. "
+        "과거 기록을 선택하면 API 재호출(또는 유료 구글 크레딧 차감) 없이 즉시 다시 확인할 수 있습니다."
+    )
+    if _IS_CLOUD:
+        st.info(
+            "클라우드(모바일) 환경은 서버 재시작 시 임시 저장소가 초기화될 수 있습니다. "
+            "중요한 기록은 아래 **「기록 백업 · 복원」**에서 JSON 파일로 내려받아 영구 보관하세요.",
+            icon=":material/cloud_sync:",
+        )
+
+    hs1, hs2, hs3, hs4 = st.columns(4)
+    hs1.metric("전체 저장 기록", f"{h_stats['total']:,}건", f"최초: {h_stats['oldest_at'][:10]}", delta_color="off", border=True, height="stretch")
+    hs2.metric("고유 키워드 수", f"{h_stats['unique_keywords']:,}개", "중복 제외 키워드", delta_color="off", border=True, height="stretch")
+    hs3.metric(
+        "채널별 기록",
+        f"N {h_stats['naver']} · G {h_stats['google']}",
+        f"일괄분석 {h_stats['batch']}건",
+        delta_color="off",
+        border=True,
+        height="stretch",
+    )
+    hs4.metric("영구 DB 용량", f"{h_stats['size_kb']:,.1f} KB", "자동 영구 저장 중", delta_color="off", border=True, height="stretch")
+
+    with st.container(border=True):
+        hf1, hf2, hf3 = st.columns([2.2, 1.3, 1.5], vertical_alignment="bottom")
+        with hf1:
+            period_choice = (
+                st.segmented_control(
+                    "조회 기간",
+                    ["최근 7일", "최근 30일 (한 달)", "최근 90일", "전체 (영구 보관)"],
+                    default="최근 30일 (한 달)",
+                    key="history_period_choice",
+                )
+                or "최근 30일 (한 달)"
+            )
+        with hf2:
+            mode_choice = st.selectbox(
+                "분석 구분",
+                ["전체", "네이버", "구글", "일괄분석"],
+                key="history_mode_choice",
+            )
+        with hf3:
+            search_filter = st.text_input(
+                "키워드 검색 필터",
+                placeholder="예: 구찌, 애드센스",
+                key="history_search_filter",
+            )
+
+        period_days_map = {
+            "최근 7일": 7,
+            "최근 30일 (한 달)": 30,
+            "최근 90일": 90,
+            "전체 (영구 보관)": None,
+        }
+        mode_code_map = {
+            "전체": "all",
+            "네이버": "naver",
+            "구글": "google",
+            "일괄분석": "batch",
+        }
+
+        hist_df = list_history(
+            days=period_days_map[period_choice],
+            mode=mode_code_map[mode_choice],
+            search_text=search_filter,
+            limit=1000,
+        )
+
+        if hist_df.empty:
+            st.info("조건에 맞는 저장된 조사 기록이 없습니다. 네이버·일괄분석·구글 탭에서 키워드를 분석하면 여기에 자동으로 쌓입니다.")
+        else:
+            st.caption(f"조회된 기록: **{len(hist_df):,}건** (원하는 행을 클릭하면 아래에서 상세 결과 확인 및 탭 복원이 가능합니다)")
+            sel_event = st.dataframe(
+                hist_df,
+                hide_index=True,
+                on_select="rerun",
+                selection_mode="single-row",
+                key="history_table_select",
+                alt="저장된 키워드 조사 기록 및 분석 결과 로그 표",
+                column_config={
+                    "ID": st.column_config.NumberColumn(format="%d", width="small"),
+                    "월간검색량": st.column_config.NumberColumn(format="%d"),
+                    "블로그30일": st.column_config.NumberColumn(format="%d"),
+                    "카페30일": st.column_config.NumberColumn(format="%d"),
+                    "누적문서수": st.column_config.NumberColumn(format="%d"),
+                    "포화도(%)": st.column_config.NumberColumn(format="%.1f%%"),
+                    "CPC($)": st.column_config.NumberColumn(format="$%.2f"),
+                    "점수": st.column_config.NumberColumn(format="%d점"),
+                },
+            )
+
+            selected_rows = sel_event.selection.rows if sel_event and hasattr(sel_event, "selection") else []
+            active_idx = int(selected_rows[0]) if selected_rows else 0
+            sel_id = int(hist_df.iloc[active_idx]["ID"])
+            detail = get_history_detail(sel_id)
+            if detail:
+                st.divider()
+                if not selected_rows:
+                    st.caption("가장 최근 조사 기록을 표시 중입니다. 위 표에서 다른 행을 클릭하면 해당 기록의 전체 상세 결과가 바로 열립니다.")
+
+                d_left, d_mid, d_right = st.columns([2.4, 1.3, 0.8], vertical_alignment="center")
+                with d_left:
+                    st.markdown(
+                        f"### :material/description: '{detail['keyword']}' 상세 조사 결과 "
+                        f"({detail['searched_at']})"
+                    )
+                with d_mid:
+                    if st.button(
+                        "원래 탭으로 복원 (추가 분석용)",
+                        type="primary",
+                        icon=":material/restore:",
+                        width="stretch",
+                        key=f"restore_hist_btn_{sel_id}",
+                    ):
+                        p = detail["payload"] or {}
+                        if detail["mode"] == "naver":
+                            st.session_state["naver_analysis"] = {
+                                "keyword": p.get("keyword", detail["keyword"]),
+                                "clean_input": p.get("clean_input", detail["keyword"].replace(" ", "")),
+                                "main_row": p.get("main_row", {}),
+                                "target_df": p.get("target_df", pd.DataFrame()),
+                                "all_related_df": p.get("all_related_df"),
+                                "restored_at": detail["searched_at"],
+                                "restored_vol_info": p.get("vol_info"),
+                                "restored_fresh_info": p.get("fresh_info"),
+                                "restored_cafe_info": p.get("cafe_info"),
+                                "restored_serp_info": p.get("serp_info"),
+                                "history_saved": True,
+                            }
+                            st.toast("네이버 탭으로 복원했습니다!", icon=":material/check_circle:")
+                            st.success("복원 완료! 상단 **「네이버 키워드 분석」** 탭에서 트렌드·자동완성·재조회를 이어서 할 수 있습니다.")
+                        elif detail["mode"] == "google":
+                            restored_g = dict(p)
+                            restored_g["restored_at"] = detail["searched_at"]
+                            st.session_state["google_analysis"] = restored_g
+                            st.toast("구글 탭으로 복원했습니다!", icon=":material/check_circle:")
+                            st.success("복원 완료! 상단 **「구글 키워드 분석 · 비교」** 탭에서 크레딧 소모 없이 이어서 볼 수 있습니다.")
+                        elif detail["mode"] == "batch":
+                            st.session_state["batch_analysis"] = {
+                                "df": p.get("df", pd.DataFrame()),
+                                "include_30d": bool(p.get("include_30d", True)),
+                            }
+                            st.toast("일괄 분석 탭으로 복원했습니다!", icon=":material/check_circle:")
+                            st.success("복원 완료! 상단 **「다중 키워드 일괄 분석」** 탭에서 이어서 비교할 수 있습니다.")
+                with d_right:
+                    if st.button(
+                        "기록 삭제",
+                        icon=":material/delete:",
+                        width="stretch",
+                        key=f"del_hist_btn_{sel_id}",
+                    ):
+                        delete_history_entry(sel_id)
+                        st.toast("선택한 기록을 삭제했습니다.", icon=":material/delete:")
+                        st.rerun()
+
+                # Same-keyword trend comparison across past saved snapshots (if 2+ records exist)
+                same_kw_df = list_history(
+                    days=None,
+                    mode=detail["mode"],
+                    search_text=detail["keyword"],
+                    limit=50,
+                )
+                same_kw_exact = same_kw_df[same_kw_df["키워드"] == detail["keyword"]]
+                if len(same_kw_exact) >= 2:
+                    with st.expander(
+                        f"같은 키워드 과거 변화 추이 비교 ({len(same_kw_exact)}회 기록)",
+                        icon=":material/timeline:",
+                    ):
+                        st.dataframe(
+                            same_kw_exact[["조사일시", "월간검색량", "블로그30일", "카페30일", "누적문서수", "포화도(%)", "CPC($)", "등급", "점수"]],
+                            hide_index=True,
+                            alt=f"{detail['keyword']} 과거 조사 시점별 지표 변화 비교 표",
+                        )
+
+                p = detail["payload"] or {}
+
+                # === 1. NAVER FULL RICH DETAIL VIEW ===
+                if detail["mode"] == "naver" and p.get("main_row"):
+                    hm = p["main_row"]
+                    h_vol = p.get("vol_info")
+                    h_fresh = p.get("fresh_info")
+                    h_cafe = p.get("cafe_info")
+                    h_serp = p.get("serp_info")
+                    h_tdf = p.get("target_df") if isinstance(p.get("target_df"), pd.DataFrame) else pd.DataFrame()
+                    h_eval = p.get("eval_res") or {
+                        "grade_label": detail["grade"],
+                        "score": detail["score"] or 0,
+                        "badge_color": "blue",
+                        "one_line_verdict": detail["verdict"],
+                        "reasons": [],
+                        "breakdown": [],
+                    }
+                    h_kw = p.get("keyword", detail["keyword"])
+                    h_msearch = int(hm.get("총검색량", 0))
+
+                    # Comprehensive Grade Card
+                    with st.container(border=True):
+                        hl, hr = st.columns([3, 1], vertical_alignment="center")
+                        with hl:
+                            st.subheader(f"'{h_kw}' 종합 판정", icon=":material/stars:")
+                        with hr:
+                            st.badge(
+                                f"{h_eval.get('grade_label', detail['grade'])} · {h_eval.get('score', detail['score'] or 0)}점",
+                                icon=":material/verified:",
+                                color=h_eval.get("badge_color", "blue"),
+                            )
+                        if h_eval.get("one_line_verdict"):
+                            st.markdown(f"**한줄 판정:** {h_eval['one_line_verdict']}")
+                        if h_eval.get("reasons"):
+                            st.markdown("\n".join(f"- {r}" for r in h_eval["reasons"]))
+                        if h_eval.get("breakdown"):
+                            with st.expander("항목별 배점표 보기", icon=":material/rule:"):
+                                st.dataframe(
+                                    pd.DataFrame(h_eval["breakdown"]),
+                                    hide_index=True,
+                                    alt=f"{h_kw} 저장 기록 항목별 배점표",
+                                )
+
+                    # 4x2 KPI Grid
+                    hr1c1, hr1c2, hr1c3, hr1c4 = st.columns(4)
+                    hr1c1.metric(
+                        "월간 총 검색량",
+                        f"{h_msearch:,}",
+                        f"PC {int(hm.get('PC검색량', 0)):,} / MO {int(hm.get('모바일검색량', 0)):,}",
+                        delta_color="off",
+                        border=True,
+                        height="stretch",
+                    )
+                    hr1c2.metric(
+                        "블로그 30일 발행량",
+                        h_vol["display_text"] if h_vol else "-",
+                        f"일평균 약 {h_vol['daily_avg']:,.1f}건" if h_vol else "-",
+                        delta_color="off",
+                        border=True,
+                        height="stretch",
+                    )
+                    hr1c3.metric(
+                        "블로그 누적 문서수",
+                        f"{int(hm.get('블로그문서수', 0)):,}",
+                        f"누적 포화도 {float(hm.get('포화도', 0)):.2f}",
+                        delta_color="off",
+                        border=True,
+                        height="stretch",
+                    )
+                    hr1c4.metric(
+                        "광고 경쟁 · 최신성",
+                        str(hm.get("경쟁정도", "-")),
+                        (
+                            f"상위 30일내 {h_fresh['within_30d_ratio']:.0f}% (평균 {h_fresh['avg_age_days']:.0f}일)"
+                            if h_fresh and h_fresh.get("count")
+                            else "최신성 정보 없음"
+                        ),
+                        delta_color="off",
+                        border=True,
+                        height="stretch",
+                    )
+
+                    # Blog + Cafe 2-column comparison card
+                    render_blog_cafe_comparison_card(
+                        main_keyword=h_kw,
+                        monthly_search_vol=h_msearch,
+                        vol_info=h_vol,
+                        cafe_info=h_cafe,
+                    )
+
+                    # Detailed inner tabs for full inspection right inside History
+                    ht_top, ht_serp, ht_rel, ht_ai = st.tabs(
+                        [
+                            ":material/article: 상위 블로그 · 카페 TOP 10",
+                            ":material/view_agenda: PC · 모바일 섹션 배치",
+                            f":material/table_chart: 연관 키워드 ({len(h_tdf)}개)",
+                            ":material/content_copy: AI 복사용 리포트",
+                        ]
+                    )
+                    with ht_top:
+                        b_col, c_col = st.columns(2)
+                        with b_col:
+                            st.markdown("**상위 노출 블로그 TOP 10**")
+                            if h_fresh and isinstance(h_fresh.get("top_df"), pd.DataFrame) and not h_fresh["top_df"].empty:
+                                st.dataframe(
+                                    h_fresh["top_df"],
+                                    hide_index=True,
+                                    alt=f"{h_kw} 저장된 상위 블로그 TOP 10",
+                                    column_config={
+                                        "순위": st.column_config.NumberColumn(format="%d"),
+                                        "경과일": st.column_config.NumberColumn(format="%d일"),
+                                        "링크": st.column_config.LinkColumn("원문", display_text="열기"),
+                                    },
+                                )
+                            else:
+                                st.caption("저장된 블로그 TOP 10 데이터 없음")
+                        with c_col:
+                            st.markdown("**상위 노출 네이버 카페 TOP 10**")
+                            if h_cafe and isinstance(h_cafe.get("top_df"), pd.DataFrame) and not h_cafe["top_df"].empty:
+                                st.dataframe(
+                                    h_cafe["top_df"],
+                                    hide_index=True,
+                                    alt=f"{h_kw} 저장된 상위 카페 TOP 10",
+                                    column_config={
+                                        "순위": st.column_config.NumberColumn(format="%d"),
+                                        "링크": st.column_config.LinkColumn("원문", display_text="열기"),
+                                    },
+                                )
+                            else:
+                                st.caption("저장된 카페 TOP 10 데이터 없음")
+
+                    with ht_serp:
+                        if h_serp and isinstance(h_serp.get("pc"), dict) and isinstance(h_serp.get("mobile"), dict):
+                            sc_pc, sc_mo = st.columns(2)
+                            with sc_pc:
+                                pc_r = h_serp["pc"].get("first_blog_rank")
+                                st.markdown(f"**PC 통합검색** (블로그 첫 노출: {f'{pc_r}번째' if pc_r else '미노출'} · 광고 {h_serp['pc'].get('ad_count', 0)}개)")
+                                if isinstance(h_serp["pc"].get("sections_df"), pd.DataFrame) and not h_serp["pc"]["sections_df"].empty:
+                                    st.dataframe(h_serp["pc"]["sections_df"], hide_index=True, alt=f"{h_kw} 저장된 PC 섹션 순서")
+                            with sc_mo:
+                                mo_r = h_serp["mobile"].get("first_blog_rank")
+                                st.markdown(f"**모바일 통합검색** (블로그 첫 노출: {f'{mo_r}번째' if mo_r else '미노출'} · 광고 {h_serp['mobile'].get('ad_count', 0)}개)")
+                                if isinstance(h_serp["mobile"].get("sections_df"), pd.DataFrame) and not h_serp["mobile"]["sections_df"].empty:
+                                    st.dataframe(h_serp["mobile"]["sections_df"], hide_index=True, alt=f"{h_kw} 저장된 모바일 섹션 순서")
+                        else:
+                            st.caption("저장된 통합검색 섹션 배치 데이터가 없습니다.")
+
+                    with ht_rel:
+                        if not h_tdf.empty:
+                            st.dataframe(
+                                h_tdf,
+                                hide_index=True,
+                                alt=f"{h_kw} 저장된 연관 키워드 표",
+                                column_config={
+                                    "PC검색량": st.column_config.NumberColumn(format="%d"),
+                                    "모바일검색량": st.column_config.NumberColumn(format="%d"),
+                                    "총검색량": st.column_config.NumberColumn(format="%d"),
+                                    "블로그문서수": st.column_config.NumberColumn(format="%d"),
+                                    "포화도": st.column_config.NumberColumn(format="%.2f"),
+                                },
+                            )
+                            st.download_button(
+                                label="이 기록 연관 키워드 CSV 다운로드",
+                                data=h_tdf.to_csv(index=False).encode("utf-8-sig"),
+                                file_name=f"history_naver_{h_kw.replace(' ', '')}_{sel_id}.csv",
+                                mime="text/csv",
+                                icon=":material/download:",
+                                key=f"hist_rel_csv_{sel_id}",
+                            )
+                        else:
+                            st.caption("저장된 연관 키워드 표가 없습니다.")
+
+                    with ht_ai:
+                        md_preview = build_naver_ai_report(
+                            keyword=h_kw,
+                            main_row=hm,
+                            eval_res=h_eval,
+                            selected_sections=list(REPORT_SECTION_OPTIONS),
+                            vol_info=h_vol,
+                            fresh_info=h_fresh,
+                            serp_info=h_serp,
+                            related_df=h_tdf,
+                            cafe_info=h_cafe,
+                            include_ai_prompt=True,
+                        )
+                        st.caption("오른쪽 위 **복사 아이콘(📋)**을 눌러 AI 채팅창에 바로 `Ctrl+V` 하세요.")
+                        st.code(md_preview, language="markdown")
+
+                # === 2. GOOGLE FULL RICH DETAIL VIEW ===
+                elif detail["mode"] == "google":
+                    hg_kw = p.get("keyword", detail["keyword"])
+                    hg_m = p.get("metrics")
+                    hg_s = p.get("serp")
+                    hg_nv = p.get("naver_cmp")
+                    hg_rel = p.get("related_df") if isinstance(p.get("related_df"), pd.DataFrame) else pd.DataFrame()
+                    hg_ev = evaluate_google_opportunity(metrics=hg_m, serp=hg_s, naver_cmp=hg_nv)
+
+                    if hg_ev:
+                        with st.container(border=True):
+                            gl, gr = st.columns([3, 1], vertical_alignment="center")
+                            with gl:
+                                st.subheader(f"'{hg_kw}' 구글 · 애드센스 종합 판정", icon=":material/stars:")
+                            with gr:
+                                st.badge(
+                                    f"{hg_ev['grade_label']} · {hg_ev['score']}점",
+                                    icon=":material/verified:",
+                                    color=hg_ev["badge_color"],
+                                )
+                            st.markdown(f"**한줄 판정:** {hg_ev['one_line_verdict']}")
+                            if hg_ev.get("channel_tip"):
+                                st.badge(hg_ev["channel_tip"], icon=":material/campaign:", color="blue")
+                            if hg_ev.get("reasons"):
+                                st.markdown("\n".join(f"- {r}" for r in hg_ev["reasons"]))
+                            if hg_ev.get("breakdown"):
+                                with st.expander("항목별 배점표 보기", icon=":material/rule:"):
+                                    st.dataframe(pd.DataFrame(hg_ev["breakdown"]), hide_index=True, alt=f"{hg_kw} 구글 배점표")
+
+                    gk1, gk2, gk3, gk4 = st.columns(4)
+                    gk1.metric("구글 월간 검색량", f"{hg_m['search_volume']:,}" if hg_m else "-", "한국(KR)", delta_color="off", border=True, height="stretch")
+                    gk2.metric(
+                        "예상 CPC",
+                        f"${hg_m['cpc_usd']:.2f}" if hg_m else "-",
+                        f"약 {hg_m['cpc_krw']:,}원" if hg_m else "-",
+                        delta_color="off",
+                        border=True,
+                        height="stretch",
+                    )
+                    gk3.metric(
+                        "구글 광고 경쟁",
+                        hg_m["competition"] if hg_m else "-",
+                        f"지수 {hg_m['competition_index']}/100" if hg_m else "-",
+                        delta_color="off",
+                        border=True,
+                        height="stretch",
+                    )
+                    w_cnt = hg_s.get("web_results_count") if hg_s else None
+                    gk4.metric(
+                        "구글 웹문서 수",
+                        f"{w_cnt:,}" if w_cnt is not None else "-",
+                        ("AI 개요 노출" if hg_s.get("has_ai_overview") else "AI 개요 미노출") if hg_s else "-",
+                        delta_color="off",
+                        border=True,
+                        height="stretch",
+                    )
+
+                    gt_serp, gt_trend, gt_rel, gt_ai = st.tabs(
+                        [
+                            ":material/travel_explore: 구글 TOP 10 · 도메인 · AI 개요",
+                            ":material/trending_up: 12개월 트렌드 · 네이버 비교",
+                            f":material/table_chart: 구글 연관 키워드 ({len(hg_rel)}개)",
+                            ":material/content_copy: AI 복사용 리포트",
+                        ]
+                    )
+                    with gt_serp:
+                        if hg_s:
+                            if hg_s.get("has_ai_overview") and hg_s.get("ai_overview_text"):
+                                st.info(f"**AI 개요 요약:** {hg_s['ai_overview_text']}", icon=":material/auto_awesome:")
+                            gs1, gs2 = st.columns([1.1, 1])
+                            with gs1:
+                                if isinstance(hg_s.get("domain_dist_df"), pd.DataFrame) and not hg_s["domain_dist_df"].empty:
+                                    st.markdown("**도메인 유형 분포**")
+                                    st.bar_chart(hg_s["domain_dist_df"], x="유형", y="개수", alt=f"{hg_kw} 저장된 도메인 분포")
+                            with gs2:
+                                st.markdown("**관련 질문 (PAA)**")
+                                if hg_s.get("paa_list"):
+                                    st.markdown("\n".join(f"- {q}" for q in hg_s["paa_list"][:8]))
+                                else:
+                                    st.caption("관련 질문 없음")
+                            if isinstance(hg_s.get("organic_df"), pd.DataFrame) and not hg_s["organic_df"].empty:
+                                st.markdown("**구글 검색 결과 TOP 10**")
+                                st.dataframe(
+                                    hg_s["organic_df"],
+                                    hide_index=True,
+                                    alt=f"{hg_kw} 저장된 구글 TOP 10",
+                                    column_config={
+                                        "순위": st.column_config.NumberColumn(format="%d"),
+                                        "링크": st.column_config.LinkColumn("원문", display_text="열기"),
+                                    },
+                                )
+                        else:
+                            st.caption("저장된 구글 SERP 데이터가 없습니다.")
+
+                    with gt_trend:
+                        if hg_m and isinstance(hg_m.get("monthly_df"), pd.DataFrame) and not hg_m["monthly_df"].empty:
+                            st.markdown("**구글 최근 12개월 검색량 추이**")
+                            st.line_chart(hg_m["monthly_df"], x="기간", y="검색량", alt=f"{hg_kw} 저장된 12개월 트렌드")
+                        if hg_nv:
+                            nv_v = int(hg_nv.get("search_volume", 0))
+                            g_v = int(hg_m["search_volume"]) if hg_m else 0
+                            st.markdown(f"**네이버 vs 구글 검색량:** 네이버 **{nv_v:,}회** vs 구글 **{g_v:,}회**")
+                            if hg_m:
+                                st.bar_chart(
+                                    pd.DataFrame([{"플랫폼": "네이버", "월간검색량": nv_v}, {"플랫폼": "구글", "월간검색량": g_v}]),
+                                    x="플랫폼",
+                                    y="월간검색량",
+                                    alt=f"{hg_kw} 저장된 네이버 구글 비교",
+                                )
+                        if not hg_m and not hg_nv:
+                            st.caption("저장된 트렌드·네이버 비교 데이터가 없습니다.")
+
+                    with gt_rel:
+                        if not hg_rel.empty:
+                            st.dataframe(hg_rel, hide_index=True, alt=f"{hg_kw} 저장된 구글 연관 키워드")
+                        else:
+                            st.caption("저장된 구글 연관 키워드가 없습니다.")
+
+                    with gt_ai:
+                        md_preview = build_google_ai_report(
+                            keyword=hg_kw,
+                            metrics=hg_m,
+                            serp=hg_s,
+                            naver_cmp=hg_nv,
+                            related_df=hg_rel,
+                            eval_res=hg_ev,
+                            include_ai_prompt=True,
+                        )
+                        st.code(md_preview, language="markdown")
+
+                # === 3. BATCH FULL RICH DETAIL VIEW ===
+                elif detail["mode"] == "batch" and isinstance(p.get("df"), pd.DataFrame):
+                    hb_df = p["df"]
+                    st.dataframe(hb_df, hide_index=True, alt="저장된 다중 키워드 일괄 분석 결과 표")
+                    bc_dl1, bc_dl2 = st.columns([1, 2])
+                    with bc_dl1:
+                        st.download_button(
+                            label="일괄 분석 CSV 다운로드",
+                            data=hb_df.to_csv(index=False).encode("utf-8-sig"),
+                            file_name=f"history_batch_{sel_id}.csv",
+                            mime="text/csv",
+                            icon=":material/download:",
+                            key=f"hist_batch_csv_{sel_id}",
+                        )
+                    with st.expander("AI 복사용 일괄 분석 리포트"):
+                        st.code(build_batch_ai_report(hb_df, include_ai_prompt=True), language="markdown")
+
+    with st.expander("기록 백업 · 복원 · 기간 정리 (영구 보관 관리)", icon=":material/backup:"):
+        bc1, bc2, bc3 = st.columns(3)
+        with bc1:
+            if not hist_df.empty:
+                hist_csv = hist_df.to_csv(index=False).encode("utf-8-sig")
+                st.download_button(
+                    label="조회 로그 CSV 다운로드 (엑셀용)",
+                    data=hist_csv,
+                    file_name="keyword_search_history.csv",
+                    mime="text/csv",
+                    icon=":material/download:",
+                    width="stretch",
+                    key="hist_csv_dl",
+                )
+        with bc2:
+            st.download_button(
+                label="전체 기록 영구 백업 (JSON)",
+                data=export_history_json(),
+                file_name="keyword_history_backup.json",
+                mime="application/json",
+                icon=":material/cloud_download:",
+                width="stretch",
+                key="hist_json_dl",
+            )
+        with bc3:
+            if st.button(
+                "30일 이전 기록만 정리",
+                icon=":material/auto_delete:",
+                width="stretch",
+                help="기본값은 영구 보관입니다. 30일이 지난 오래된 기록만 비우고 싶을 때 누르세요.",
+                key="prune_30d_btn",
+            ):
+                deleted = prune_history(older_than_days=30)
+                st.toast(f"30일 이전 기록 {deleted}건을 정리했습니다.", icon=":material/check_circle:")
+                st.rerun()
+
+        uploaded_backup = st.file_uploader(
+            "백업 파일(.json) 불러오기 (기존 기록과 중복 없이 병합)",
+            type=["json"],
+            key="hist_json_upload",
+        )
+        if uploaded_backup is not None:
+            if st.button("백업 기록 병합 실행", icon=":material/upload:", key="hist_json_import_btn"):
+                try:
+                    added_cnt = import_history_json(uploaded_backup.getvalue())
+                    st.success(f"총 {added_cnt}건의 새로운 기록을 복원했습니다!")
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"백업 파일 복원 오류: {exc}")

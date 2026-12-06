@@ -5,6 +5,7 @@ import pandas as pd
 REPORT_SECTION_OPTIONS: list[str] = [
     "핵심 지표 & 종합 판정",
     "상위 노출 블로그 TOP 10",
+    "상위 노출 카페 TOP 10",
     "통합검색 섹션 배치 (PC·모바일)",
     "연관 키워드 분석 표",
     "네이버 자동완성 키워드",
@@ -46,6 +47,7 @@ def build_naver_ai_report(
     serp_info: dict | None = None,
     related_df: pd.DataFrame | None = None,
     autocomplete_df: pd.DataFrame | None = None,
+    cafe_info: dict | None = None,
     include_ai_prompt: bool = True,
 ) -> str:
     """Build a clean Markdown report ready to copy & paste directly into any AI chat."""
@@ -83,10 +85,26 @@ def build_naver_ai_report(
             m_sat = est_30d / max(total_search, 1)
             rel_lbl = vol_info.get("reliability_label", "")
             sec.append(
-                f"- **최근 30일 발행량:** {vol_info.get('display_text', '-')} "
+                f"- **최근 30일 블로그 발행량:** {vol_info.get('display_text', '-')} "
                 f"(일평균 약 {vol_info.get('daily_avg', 0):,.1f}건 · {rel_lbl})"
             )
-            sec.append(f"- **월간 발행 포화도 (30일÷검색량):** {m_sat:.2f} ({m_sat * 100:.0f}%)")
+            sec.append(f"- **블로그 월간 발행 포화도 (30일÷검색량):** {m_sat:.2f} ({m_sat * 100:.1f}%)")
+        if cafe_info:
+            c_30d = int(cafe_info.get("estimated_30d", 0))
+            c_sat_pct = c_30d / max(total_search, 1) * 100.0
+            c_rel = cafe_info.get("reliability_label", "")
+            sec.append(
+                f"- **최근 30일 네이버 카페 발행량:** {cafe_info.get('display_text', '-')} "
+                f"(일평균 약 {cafe_info.get('daily_avg', 0):,.1f}건 · {c_rel} · 포화도 {c_sat_pct:.1f}%)"
+            )
+            if vol_info:
+                comb_30d = int(vol_info.get("estimated_30d", 0)) + c_30d
+                comb_sat_pct = comb_30d / max(total_search, 1) * 100.0
+                sec.append(
+                    f"- **전체(블로그+카페) 최근 30일 발행량:** {comb_30d:,}건 (전체 콘텐츠 포화 지수 {comb_sat_pct:.1f}%)"
+                )
+            if cafe_info.get("total_docs") is not None:
+                sec.append(f"- **네이버 카페 누적 문서수:** {int(cafe_info['total_docs']):,}건")
         sec.append(f"- **블로그 누적 문서수:** {doc_cnt:,}건 (누적 포화도 {cum_sat:.2f})")
         sec.append(f"- **네이버 검색광고 경쟁정도:** {comp}")
 
@@ -108,6 +126,10 @@ def build_naver_ai_report(
     if "상위 노출 블로그 TOP 10" in selected_sections and fresh_info and not fresh_info["top_df"].empty:
         top_clean = fresh_info["top_df"][["순위", "제목", "블로그명", "작성일", "경과일"]].copy()
         parts.append("\n## 2. 상위 노출 블로그 TOP 10 (정확도순)\n" + _df_to_markdown_table(top_clean, max_rows=10))
+
+    if "상위 노출 카페 TOP 10" in selected_sections and cafe_info and not cafe_info["top_df"].empty:
+        cafe_clean = cafe_info["top_df"][["순위", "제목", "카페명", "작성일"]].copy()
+        parts.append("\n## 2-2. 상위 노출 네이버 카페 TOP 10 (최근 30일)\n" + _df_to_markdown_table(cafe_clean, max_rows=10))
 
     if "통합검색 섹션 배치 (PC·모바일)" in selected_sections and serp_info:
         pc = serp_info.get("pc", {})

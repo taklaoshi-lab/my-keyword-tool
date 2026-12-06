@@ -113,7 +113,12 @@ def analyze_keywords_batch(
         row_data["블로그누적문서수"] = doc_count
         row_data["누적포화도"] = cum_sat
         row_data["광고경쟁정도"] = comp_idx
-        row_data["추천등급"] = grade_keyword_row(total_search, doc_count, est_30d_val)
+        row_data["추천등급"] = grade_keyword_row(
+            total_search,
+            doc_count,
+            est_30d_val,
+            ad_competition=comp_idx,
+        )
         rows.append(row_data)
 
         if progress_callback:

@@ -1,0 +1,372 @@
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+from datetime import datetime, timedelta
+from typing import Any
+import pandas as pd
+
+_BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DEFAULT_DB_PATH = os.path.join(_BASE_DIR, "data", "keyword_history.db")
+
+
+def _ensure_db(db_path: str = DEFAULT_DB_PATH) -> str:
+    os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS search_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                searched_at TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                keyword TEXT NOT NULL,
+                monthly_search INTEGER,
+                blog_30d INTEGER,
+                cafe_30d INTEGER,
+                doc_count INTEGER,
+                saturation_pct REAL,
+                cpc_usd REAL,
+                grade TEXT,
+                score INTEGER,
+                verdict TEXT,
+                payload_json TEXT
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_history_searched_at ON search_history (searched_at DESC)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_history_mode_kw ON search_history (mode, keyword)"
+        )
+        conn.commit()
+    return db_path
+
+
+def _serialize_obj(obj: Any) -> Any:
+    """Recursively convert pandas DataFrames and numpy scalars into JSON-safe structures."""
+    if isinstance(obj, pd.DataFrame):
+        return {
+            "__type__": "dataframe",
+            "columns": [str(c) for c in obj.columns],
+            "records": json.loads(obj.to_json(orient="records", force_ascii=False, date_format="iso")),
+        }
+    if isinstance(obj, dict):
+        return {str(k): _serialize_obj(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_serialize_obj(v) for v in obj]
+    if hasattr(obj, "item") and callable(getattr(obj, "item")):
+        try:
+            return obj.item()
+        except Exception:
+            pass
+    if isinstance(obj, (str, int, float, bool)) or obj is None:
+        return obj
+    return str(obj)
+
+
+def _deserialize_obj(obj: Any) -> Any:
+    """Restore JSON-serialized structures including pandas DataFrames."""
+    if isinstance(obj, dict):
+        if obj.get("__type__") == "dataframe":
+            cols = obj.get("columns") or []
+            recs = obj.get("records") or []
+            return pd.DataFrame(recs, columns=cols) if recs else pd.DataFrame(columns=cols)
+        return {k: _deserialize_obj(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_deserialize_obj(v) for v in obj]
+    return obj
+
+
+def save_history_entry(
+    mode: str,
+    keyword: str,
+    monthly_search: int | None = None,
+    blog_30d: int | None = None,
+    cafe_30d: int | None = None,
+    doc_count: int | None = None,
+    saturation_pct: float | None = None,
+    cpc_usd: float | None = None,
+    grade: str = "-",
+    score: int | None = None,
+    verdict: str = "",
+    payload: dict | None = None,
+    searched_at: str | None = None,
+    db_path: str = DEFAULT_DB_PATH,
+) -> int:
+    """Persist a keyword analysis record and full snapshot into SQLite."""
+    _ensure_db(db_path)
+    ts = searched_at or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    payload_str = json.dumps(_serialize_obj(payload or {}), ensure_ascii=False)
+
+    with sqlite3.connect(db_path) as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO search_history (
+                searched_at, mode, keyword, monthly_search, blog_30d, cafe_30d,
+                doc_count, saturation_pct, cpc_usd, grade, score, verdict, payload_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                ts,
+                mode,
+                keyword.strip(),
+                int(monthly_search) if monthly_search is not None else None,
+                int(blog_30d) if blog_30d is not None else None,
+                int(cafe_30d) if cafe_30d is not None else None,
+                int(doc_count) if doc_count is not None else None,
+                round(float(saturation_pct), 2) if saturation_pct is not None else None,
+                round(float(cpc_usd), 2) if cpc_usd is not None else None,
+                str(grade or "-"),
+                int(score) if score is not None else None,
+                str(verdict or ""),
+                payload_str,
+            ),
+        )
+        conn.commit()
+        return int(cur.lastrowid or 0)
+
+
+def list_history(
+    days: int | None = 30,
+    mode: str | None = None,
+    search_text: str = "",
+    limit: int = 500,
+    db_path: str = DEFAULT_DB_PATH,
+) -> pd.DataFrame:
+    """Query saved keyword search history as a clean DataFrame (newest first)."""
+    _ensure_db(db_path)
+    clauses: list[str] = []
+    params: list[Any] = []
+
+    if days is not None and days > 0:
+        cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+        clauses.append("searched_at >= ?")
+        params.append(cutoff)
+
+    if mode and mode != "all":
+        clauses.append("mode = ?")
+        params.append(mode)
+
+    if search_text and search_text.strip():
+        clauses.append("keyword LIKE ?")
+        params.append(f"%{search_text.strip()}%")
+
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    sql = f"""
+        SELECT
+            id, searched_at, mode, keyword, monthly_search, blog_30d, cafe_30d,
+            doc_count, saturation_pct, cpc_usd, grade, score, verdict
+        FROM search_history
+        {where_sql}
+        ORDER BY searched_at DESC, id DESC
+        LIMIT ?
+    """
+    params.append(int(limit))
+
+    mode_label_map = {
+        "naver": "네이버",
+        "google": "구글",
+        "batch": "일괄분석",
+    }
+
+    with sqlite3.connect(db_path) as conn:
+        rows = conn.execute(sql, params).fetchall()
+
+    records = []
+    for r in rows:
+        records.append(
+            {
+                "ID": int(r[0]),
+                "조사일시": str(r[1]),
+                "구분": mode_label_map.get(str(r[2]), str(r[2])),
+                "키워드": str(r[3]),
+                "월간검색량": r[4],
+                "블로그30일": r[5],
+                "카페30일": r[6],
+                "누적문서수": r[7],
+                "포화도(%)": r[8],
+                "CPC($)": r[9],
+                "등급": str(r[10] or "-"),
+                "점수": r[11],
+                "한줄판정": str(r[12] or ""),
+            }
+        )
+
+    cols = [
+        "ID", "조사일시", "구분", "키워드", "월간검색량", "블로그30일",
+        "카페30일", "누적문서수", "포화도(%)", "CPC($)", "등급", "점수", "한줄판정",
+    ]
+    return pd.DataFrame(records, columns=cols)
+
+
+def get_history_detail(record_id: int, db_path: str = DEFAULT_DB_PATH) -> dict | None:
+    """Load one full saved analysis snapshot (with restored DataFrames) by ID."""
+    _ensure_db(db_path)
+    with sqlite3.connect(db_path) as conn:
+        row = conn.execute(
+            """
+            SELECT
+                id, searched_at, mode, keyword, monthly_search, blog_30d, cafe_30d,
+                doc_count, saturation_pct, cpc_usd, grade, score, verdict, payload_json
+            FROM search_history
+            WHERE id = ?
+            """,
+            (int(record_id),),
+        ).fetchone()
+    if not row:
+        return None
+    try:
+        raw_payload = json.loads(row[13]) if row[13] else {}
+        payload = _deserialize_obj(raw_payload)
+    except Exception:
+        payload = {}
+
+    return {
+        "id": int(row[0]),
+        "searched_at": str(row[1]),
+        "mode": str(row[2]),
+        "keyword": str(row[3]),
+        "monthly_search": row[4],
+        "blog_30d": row[5],
+        "cafe_30d": row[6],
+        "doc_count": row[7],
+        "saturation_pct": row[8],
+        "cpc_usd": row[9],
+        "grade": str(row[10] or "-"),
+        "score": row[11],
+        "verdict": str(row[12] or ""),
+        "payload": payload,
+    }
+
+
+def delete_history_entry(record_id: int, db_path: str = DEFAULT_DB_PATH) -> None:
+    _ensure_db(db_path)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("DELETE FROM search_history WHERE id = ?", (int(record_id),))
+        conn.commit()
+
+
+def prune_history(older_than_days: int = 30, db_path: str = DEFAULT_DB_PATH) -> int:
+    """Delete entries older than N days and return number of deleted rows."""
+    _ensure_db(db_path)
+    cutoff = (datetime.now() - timedelta(days=int(older_than_days))).strftime("%Y-%m-%d %H:%M:%S")
+    with sqlite3.connect(db_path) as conn:
+        cur = conn.execute("DELETE FROM search_history WHERE searched_at < ?", (cutoff,))
+        conn.commit()
+        return int(cur.rowcount or 0)
+
+
+def clear_all_history(db_path: str = DEFAULT_DB_PATH) -> None:
+    _ensure_db(db_path)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("DELETE FROM search_history")
+        conn.commit()
+
+
+def get_history_stats(db_path: str = DEFAULT_DB_PATH) -> dict:
+    _ensure_db(db_path)
+    with sqlite3.connect(db_path) as conn:
+        total = conn.execute("SELECT COUNT(*) FROM search_history").fetchone()[0]
+        uniq_kw = conn.execute("SELECT COUNT(DISTINCT keyword) FROM search_history").fetchone()[0]
+        oldest = conn.execute("SELECT MIN(searched_at) FROM search_history").fetchone()[0]
+        mode_rows = conn.execute(
+            "SELECT mode, COUNT(*) FROM search_history GROUP BY mode"
+        ).fetchall()
+    counts = {str(m): int(c) for m, c in mode_rows}
+    size_kb = round(os.path.getsize(db_path) / 1024.0, 1) if os.path.exists(db_path) else 0.0
+    return {
+        "total": int(total),
+        "unique_keywords": int(uniq_kw),
+        "naver": counts.get("naver", 0),
+        "google": counts.get("google", 0),
+        "batch": counts.get("batch", 0),
+        "oldest_at": str(oldest) if oldest else "-",
+        "size_kb": size_kb,
+    }
+
+
+def export_history_json(db_path: str = DEFAULT_DB_PATH) -> bytes:
+    """Export all saved history records as UTF-8 JSON bytes for permanent backup."""
+    _ensure_db(db_path)
+    with sqlite3.connect(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT
+                searched_at, mode, keyword, monthly_search, blog_30d, cafe_30d,
+                doc_count, saturation_pct, cpc_usd, grade, score, verdict, payload_json
+            FROM search_history
+            ORDER BY searched_at ASC, id ASC
+            """
+        ).fetchall()
+    items = [
+        {
+            "searched_at": r[0],
+            "mode": r[1],
+            "keyword": r[2],
+            "monthly_search": r[3],
+            "blog_30d": r[4],
+            "cafe_30d": r[5],
+            "doc_count": r[6],
+            "saturation_pct": r[7],
+            "cpc_usd": r[8],
+            "grade": r[9],
+            "score": r[10],
+            "verdict": r[11],
+            "payload": json.loads(r[12]) if r[12] else {},
+        }
+        for r in rows
+    ]
+    return json.dumps({"version": 1, "records": items}, ensure_ascii=False, indent=2).encode("utf-8")
+
+
+def import_history_json(raw_bytes: bytes, db_path: str = DEFAULT_DB_PATH) -> int:
+    """Import records from an exported JSON backup (skipping exact timestamp+mode+keyword duplicates)."""
+    _ensure_db(db_path)
+    data = json.loads(raw_bytes.decode("utf-8"))
+    records = data.get("records") if isinstance(data, dict) else []
+    if not isinstance(records, list):
+        return 0
+
+    inserted = 0
+    with sqlite3.connect(db_path) as conn:
+        for rec in records:
+            ts = str(rec.get("searched_at") or "")
+            mode = str(rec.get("mode") or "")
+            kw = str(rec.get("keyword") or "")
+            if not (ts and mode and kw):
+                continue
+            exists = conn.execute(
+                "SELECT 1 FROM search_history WHERE searched_at = ? AND mode = ? AND keyword = ? LIMIT 1",
+                (ts, mode, kw),
+            ).fetchone()
+            if exists:
+                continue
+            payload_str = json.dumps(rec.get("payload") or {}, ensure_ascii=False)
+            conn.execute(
+                """
+                INSERT INTO search_history (
+                    searched_at, mode, keyword, monthly_search, blog_30d, cafe_30d,
+                    doc_count, saturation_pct, cpc_usd, grade, score, verdict, payload_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ts,
+                    mode,
+                    kw,
+                    rec.get("monthly_search"),
+                    rec.get("blog_30d"),
+                    rec.get("cafe_30d"),
+                    rec.get("doc_count"),
+                    rec.get("saturation_pct"),
+                    rec.get("cpc_usd"),
+                    str(rec.get("grade") or "-"),
+                    rec.get("score"),
+                    str(rec.get("verdict") or ""),
+                    payload_str,
+                ),
+            )
+            inserted += 1
+        conn.commit()
+    return inserted

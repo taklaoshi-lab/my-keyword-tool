@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>나만의 키워드 분석기 — 네이버 무료 API 키 5분 발급 가이드</title>
+  <style>
+    :root {
+      --primary: #059669;
+      --primary-light: #ecfdf5;
+      --border: #e5e7eb;
+      --text: #111827;
+      --muted: #4b5563;
+      --warn-bg: #fffbeb;
+      --warn-border: #f59e0b;
+      --bg: #f9fafb;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 32px 16px 64px;
+      font-family: "Malgun Gothic", "Noto Sans KR", -apple-system, BlinkMacSystemFont, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.65;
+    }
+    .wrap { max-width: 820px; margin: 0 auto; }
+    .hero {
+      background: linear-gradient(135deg, #065f46, #059669);
+      color: #fff;
+      border-radius: 16px;
+      padding: 28px 32px;
+      margin-bottom: 24px;
+      box-shadow: 0 8px 24px rgba(5, 150, 105, 0.18);
+    }
+    .hero h1 { margin: 0 0 8px; font-size: 1.65rem; }
+    .hero p { margin: 0; opacity: 0.94; font-size: 0.98rem; }
+    .badges { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+    .badge {
+      background: rgba(255,255,255,0.18);
+      padding: 4px 12px;
+      border-radius: 999px;
+      font-size: 0.84rem;
+      font-weight: 600;
+    }
+    .card {
+      background: #fff;
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 24px 26px;
+      margin-bottom: 18px;
+      box-shadow: 0 2px 8px rgba(0,0,0,0.03);
+    }
+    .step-tag {
+      display: inline-block;
+      background: var(--primary-light);
+      color: var(--primary);
+      font-weight: 700;
+      font-size: 0.82rem;
+      padding: 3px 10px;
+      border-radius: 999px;
+      margin-bottom: 8px;
+    }
+    h2 { margin: 0 0 12px; font-size: 1.2rem; }
+    ol, ul { margin: 8px 0 12px; padding-left: 22px; }
+    li { margin-bottom: 7px; }
+    code {
+      background: #f3f4f6;
+      padding: 2px 6px;
+      border-radius: 5px;
+      font-family: Consolas, monospace;
+      font-size: 0.9rem;
+      color: #065f46;
+    }
+    a.btn {
+      display: inline-block;
+      margin: 6px 0 10px;
+      background: var(--primary);
+      color: #fff;
+      text-decoration: none;
+      padding: 9px 16px;
+      border-radius: 8px;
+      font-weight: 600;
+      font-size: 0.92rem;
+    }
+    a.btn:hover { background: #047857; }
+    .warn {
+      background: var(--warn-bg);
+      border-left: 4px solid var(--warn-border);
+      padding: 12px 16px;
+      border-radius: 8px;
+      margin-top: 12px;
+      font-size: 0.92rem;
+    }
+    .ok {
+      background: var(--primary-light);
+      border-left: 4px solid var(--primary);
+      padding: 12px 16px;
+      border-radius: 8px;
+      margin-top: 12px;
+      font-size: 0.92rem;
+    }
+    table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 0.92rem; }
+    th, td { border: 1px solid var(--border); padding: 9px 12px; text-align: left; }
+    th { background: #f3f4f6; }
+    .footer { text-align: center; color: var(--muted); font-size: 0.85rem; margin-top: 28px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="hero">
+      <h1>나만의 키워드 분석기 — 시작 가이드</h1>
+      <p>파이썬 설치 없이 압축만 풀고 바로 실행하는 포터블 PC 프로그램입니다.<br />
+      아래 순서대로 <strong>무료 네이버 API 키 2종</strong>을 딱 한 번만 발급해 입력하면 평생 무료로 사용하실 수 있습니다.</p>
+      <div class="badges">
+        <span class="badge">설치 불필요 (포터블)</span>
+        <span class="badge">네이버 API 100% 무료</span>
+        <span class="badge">내 PC에만 안전 저장</span>
+        <span class="badge">조사 기록 영구 보관</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <span class="step-tag">STEP 0 · 실행 방법</span>
+      <h2>프로그램 켜고 끄기</h2>
+      <ol>
+        <li>압축을 푼 폴더 안에서 <code>Start_KeywordTool.bat</code> 를 더블클릭합니다.</li>
+        <li>2~5초 뒤 기본 웹 브라우저(크롬·엣지)로 키워드 분석기가 자동으로 열립니다.</li>
+        <li>종료할 때는 왼쪽 사이드바 맨 아래 <strong>「프로그램 종료」</strong> 버튼을 누르세요.</li>
+      </ol>
+      <div class="ok">
+        <strong>보안 안내:</strong> 입력하신 API 키는 내 컴퓨터 폴더 안의 <code>.env</code> 파일에만 저장되며, 외부 서버로 절대 전송되지 않습니다.
+        조사한 키워드 기록도 내 PC의 <code>data/keyword_history.db</code> 에 영구 저장됩니다.
+      </div>
+    </div>
+
+    <div class="card">
+      <span class="step-tag">STEP 1 · 약 2분 (무료)</span>
+      <h2>네이버 검색광고 API 키 발급 (월간 검색량 · 연관 키워드용)</h2>
+      <a class="btn" href="https://searchad.naver.com" target="_blank" rel="noopener">네이버 검색광고 센터 열기 →</a>
+      <ol>
+        <li>네이버 아이디로 로그인 후 <strong>[광고시스템]</strong>으로 들어갑니다. (개인/비사업자 무료 가입 가능, 광고비 충전 필요 없음)</li>
+        <li>상단 메뉴에서 <strong>[도구] → [API 사용 관리]</strong>를 클릭합니다.</li>
+        <li><strong>[네이버 검색광고 API 서비스 신청]</strong> 버튼을 누르면 즉시 3가지 값이 발급됩니다.</li>
+        <li>아래 3가지 값을 복사해 둡니다:
+          <ul>
+            <li><code>CUSTOMER_ID</code> (숫자 6~7자리)</li>
+            <li><code>액세스 라이선스 (ACCESS_LICENSE)</code></li>
+            <li><code>비밀키 (SECRET_KEY)</code></li>
+          </ul>
+        </li>
+      </ol>
+    </div>
+
+    <div class="card">
+      <span class="step-tag">STEP 2 · 약 3분 (무료)</span>
+      <h2>NCP NAVER API HUB 키 발급 (블로그·카페 문서수 · 트렌드용)</h2>
+      <a class="btn" href="https://www.ncloud.com" target="_blank" rel="noopener">네이버 클라우드 플랫폼(NCP) 열기 →</a>
+      <ol>
+        <li>네이버 클라우드 플랫폼 로그인 후 오른쪽 위 <strong>[Console]</strong>을 클릭합니다.</li>
+        <li>좌측 메뉴에서 <strong>[Services] → [AI Services] → [NAVER API HUB]</strong>로 이동합니다.</li>
+        <li><strong>[Application 등록]</strong> 클릭 후 이름은 자유롭게 입력하고, 아래 API를 모두 체크합니다:
+          <ul>
+            <li><strong>검색:</strong> <code>블로그</code>, <code>카페글</code></li>
+            <li><strong>데이터랩:</strong> <code>검색어 트렌드</code>, <code>쇼핑인사이트</code></li>
+          </ul>
+        </li>
+        <li>등록 완료 후 해당 Application의 <strong>[인증 정보]</strong> 버튼을 눌러 2가지 값을 복사합니다:
+          <ul>
+            <li><code>Client ID</code> (영문+숫자 <strong>10자리</strong>)</li>
+            <li><code>Client Secret</code> (영문+숫자 <strong>40자리</strong>)</li>
+          </ul>
+        </li>
+      </ol>
+      <div class="warn">
+        <strong>가장 흔한 실수 주의!</strong><br />
+        NCP 로그인 이메일이나 비밀번호를 넣으면 <code>401 오류</code>가 발생합니다. 반드시 Application <strong>[인증 정보]</strong> 팝업에 나오는
+        <strong>영문/숫자 10자리 Client ID</strong>와 <strong>40자리 Client Secret</strong>을 붙여넣어 주세요.
+      </div>
+    </div>
+
+    <div class="card">
+      <span class="step-tag">STEP 3 · 30초</span>
+      <h2>프로그램에 붙여넣고 저장하기 (딱 1번만!)</h2>
+      <ol>
+        <li><code>Start_KeywordTool.bat</code> 실행 후 왼쪽 사이드바의 <strong>「네이버 API 키 설정」</strong>을 펼칩니다.</li>
+        <li>STEP 1의 3개 키와 STEP 2의 2개 키를 붙여넣습니다. (<code>NCP 블로그 검색 URL</code>은 기본값 그대로 두세요.)</li>
+        <li><strong>「모든 API 키 저장하기」</strong> 버튼을 클릭합니다.</li>
+        <li><strong>「API 연결 테스트」 → 「NCP 블로그 API 테스트」</strong>를 눌러 성공 메시지가 뜨면 모든 준비가 끝납니다!</li>
+      </ol>
+    </div>
+
+    <div class="card">
+      <span class="step-tag">STEP 4 · 선택 사항</span>
+      <h2>구글 키워드 분석 · 애드센스 CPC도 쓰고 싶다면?</h2>
+      <p>구글 자동완성은 키 없이도 무료로 바로 쓸 수 있습니다. 추가 분석이 필요할 때만 아래 키를 사이드바의 <strong>「구글 API 키 설정」</strong>에 입력하세요.</p>
+      <table>
+        <thead>
+          <tr><th>서비스</th><th>기능</th><th>무료 혜택</th><th>가입 링크</th></tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Serper.dev</strong></td>
+            <td>구글 1페이지 TOP 10 · 도메인 분포 · 관련 질문(PAA)</td>
+            <td>가입 시 <strong>2,500회 무료</strong></td>
+            <td><a href="https://serper.dev" target="_blank" rel="noopener">serper.dev</a></td>
+          </tr>
+          <tr>
+            <td><strong>DataForSEO</strong></td>
+            <td>구글 월간 검색량 · 애드센스 예상 CPC · 12개월 트렌드 · AI 개요</td>
+            <td>가입 시 <strong>$1 무료 체험</strong></td>
+            <td><a href="https://dataforseo.com" target="_blank" rel="noopener">dataforseo.com</a></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <span class="step-tag">FAQ · 자주 묻는 질문</span>
+      <h2>궁금한 점</h2>
+      <ul>
+        <li><strong>Q. 네이버 API는 진짜 무료인가요?</strong><br />
+        네! 개인/일반 사용 기준 검색 API 하루 25,000회, 데이터랩 하루 1,000회까지 무료로 제공되며, 개인 키워드 분석 용도로는 평생 무료 한도 안에서 충분합니다.</li>
+        <li><strong>Q. 이전에 조사한 키워드를 다시 볼 수 있나요?</strong><br />
+        네! 상단 <strong>「조사 기록 · 로그」</strong> 탭에서 최근 7일·30일·90일·전체(영구 보관) 기록을 확인하고, 클릭 한 번으로 API 재호출 없이 과거 결과를 그대로 복원할 수 있습니다.</li>
+        <li><strong>Q. 다른 PC로 옮길 때는 어떻게 하나요?</strong><br />
+        폴더 통째로 복사하거나, 「조사 기록 · 로그」 탭에서 JSON 백업 파일을 내려받아 새 PC에서 불러오시면 됩니다.</li>
+      </ul>
+    </div>
+
+    <div class="footer">나만의 키워드 분석기 · Portable Edition Guide</div>
+  </div>
+</body>
+</html>
