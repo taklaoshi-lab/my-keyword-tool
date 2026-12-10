@@ -12,10 +12,10 @@ REPORT_SECTION_OPTIONS: list[str] = [
 ]
 
 
-def _df_to_markdown_table(df: pd.DataFrame, max_rows: int = 15) -> str:
+def _df_to_markdown_table(df: pd.DataFrame, max_rows: int | None = None) -> str:
     if df.empty:
         return "(데이터 없음)"
-    sub = df.head(max_rows)
+    sub = df.head(max_rows) if max_rows is not None else df
     cols = [str(c) for c in sub.columns]
     lines = [
         "| " + " | ".join(cols) + " |",
@@ -71,14 +71,14 @@ def build_naver_ai_report(
         comp = str(main_row.get("경쟁정도", "-"))
 
         sec = [
-            "\n## 1. 핵심 지표 및 종합 판정",
-            f"- **종합 추천 등급:** {eval_res.get('grade_label', '-')} ({eval_res.get('score', 0)}점 / 100점)",
+            "\n## 1. 핵심 지표 및 종합 판정 (최종 · 카페·최신성·모바일 배치 반영)",
+            f"- **종합 추천 등급 (최종):** {eval_res.get('grade_label', '-')} ({eval_res.get('score', 0)}점 / 100점)",
             *(
                 [f"- **한줄 판정:** {eval_res['one_line_verdict']}"]
                 if eval_res.get("one_line_verdict")
                 else []
             ),
-            f"- **월간 총 검색량:** {total_search:,}회 (PC {pc_cnt:,} / 모바일 {mo_cnt:,})",
+            f"- **월간 총 검색량:** {total_search:,}회 (PC {pc_cnt:,} / 모바일 {mo_cnt:,} · 상태: {main_row.get('검색량상태', '정상')})",
         ]
         if vol_info:
             est_30d = int(vol_info.get("estimated_30d", 0))
@@ -157,11 +157,14 @@ def build_naver_ai_report(
         )
 
     if "연관 키워드 분석 표" in selected_sections and isinstance(related_df, pd.DataFrame) and not related_df.empty:
-        parts.append("\n## 4. 연관 키워드 분석 (상위 15개)\n" + _df_to_markdown_table(related_df, max_rows=15))
+        parts.append(
+            f"\n## 4. 연관 키워드 분석 (총 {len(related_df)}개)\n"
+            + _df_to_markdown_table(related_df, max_rows=None)
+        )
 
     if "네이버 자동완성 키워드" in selected_sections and isinstance(autocomplete_df, pd.DataFrame) and not autocomplete_df.empty:
-        kws = autocomplete_df["자동완성키워드"].head(30).tolist()
-        parts.append("\n## 5. 네이버 자동완성 키워드\n- " + ", ".join(str(k) for k in kws))
+        kws = autocomplete_df["자동완성키워드"].tolist()
+        parts.append(f"\n## 5. 네이버 자동완성 키워드 (총 {len(kws)}개)\n- " + ", ".join(str(k) for k in kws))
 
     return "\n".join(parts).strip()
 
@@ -169,17 +172,27 @@ def build_naver_ai_report(
 def build_batch_ai_report(
     batch_df: pd.DataFrame,
     include_ai_prompt: bool = True,
-    max_rows: int = 30,
+    max_rows: int | None = None,
 ) -> str:
-    """Build a clean Markdown comparison report for multi-keyword batch analysis."""
+    """Build a clean Markdown comparison report for multi-keyword batch analysis (all rows by default)."""
     parts: list[str] = []
     if include_ai_prompt:
         parts.append(
-            "아래는 여러 네이버 키워드를 일괄 비교 분석한 데이터입니다. "
-            "월간 검색량, 월간 발행 포화도(30일÷검색량), 누적 포화도, 추천등급을 종합해 "
+            "아래는 여러 네이버 키워드를 일괄 비교 분석한 1차 후보 선별 데이터입니다. "
+            "월간 검색량, 월간 발행 포화도(30일÷검색량), 누적 포화도, 간이등급을 종합해 "
             "지금 블로그로 공략하기 가장 좋은 TOP 3 키워드와 이유를 정리해 주세요.\n"
+            "(주의: 표의 '간이등급'은 검색량·문서수·블로그 30일 발행량 기준 1차 선별 등급이며, "
+            "최종 결정 전 상위 후보의 단일 종합 판정 확인을 권장합니다. "
+            "또한 '검색량상태'가 '미확인'·'API오류'인 행은 수요가 0이 아니라 조회 불가 상태이므로 성급히 제외하지 말고 재조회 후보로 별도 표시해 주세요. "
+            "'10회 미만(추정)'과 '발행량신뢰도'도 함께 고려해 판단해 주세요.)\n"
         )
-    parts.append(f"# 다중 키워드 일괄 분석 리포트 ({date.today().isoformat()}, 총 {len(batch_df)}개)")
+    shown_cnt = len(batch_df) if max_rows is None else min(len(batch_df), max_rows)
+    header_suffix = (
+        f"총 {len(batch_df)}개 전체"
+        if shown_cnt == len(batch_df)
+        else f"총 {len(batch_df)}개 중 상위 {shown_cnt}개"
+    )
+    parts.append(f"# 다중 키워드 일괄 분석 리포트 ({date.today().isoformat()}, {header_suffix})")
     cols = [c for c in batch_df.columns if c != "입력순서"]
     parts.append(_df_to_markdown_table(batch_df[cols], max_rows=max_rows))
     return "\n\n".join(parts).strip()
@@ -258,6 +271,9 @@ def build_google_ai_report(
             )
 
     if isinstance(related_df, pd.DataFrame) and not related_df.empty:
-        parts.append("\n## 4. 구글 연관 키워드 (상위 15개)\n" + _df_to_markdown_table(related_df, max_rows=15))
+        parts.append(
+            f"\n## 4. 구글 연관 키워드 (총 {len(related_df)}개)\n"
+            + _df_to_markdown_table(related_df, max_rows=None)
+        )
 
     return "\n".join(parts).strip()

@@ -267,6 +267,7 @@ def analyze_top_blog_freshness(
     items = data.get("items", [])
 
     rows: list[dict] = []
+    top_items: list[dict] = []
     ages: list[int] = []
 
     for idx, item in enumerate(items, start=1):
@@ -274,14 +275,30 @@ def analyze_top_blog_freshness(
         age_days = max(0, (ref_today - dt).days) if dt else None
         if age_days is not None:
             ages.append(age_days)
+        clean_title = _clean_html(item.get("title", ""))
+        clean_author = _clean_html(item.get("bloggername", ""))
+        clean_summary = _clean_html(item.get("description", ""))
+        post_url = str(item.get("link") or "").strip()
+        post_date_str = dt.strftime("%Y-%m-%d") if dt else None
         rows.append(
             {
                 "순위": idx,
-                "제목": _clean_html(item.get("title", "")),
-                "블로그명": _clean_html(item.get("bloggername", "")),
-                "작성일": dt.strftime("%Y-%m-%d") if dt else "-",
+                "제목": clean_title,
+                "블로그명": clean_author,
+                "작성일": post_date_str or "-",
                 "경과일": age_days,
-                "링크": item.get("link", ""),
+                "링크": post_url,
+            }
+        )
+        top_items.append(
+            {
+                "rank": idx,
+                "title": clean_title,
+                "blogger_name": clean_author,
+                "post_date": post_date_str,
+                "age_days": age_days,
+                "url": post_url or None,
+                "summary": clean_summary or None,
             }
         )
 
@@ -290,14 +307,16 @@ def analyze_top_blog_freshness(
     if not ages:
         return {
             "count": len(rows),
-            "avg_age_days": 0.0,
-            "median_age_days": 0.0,
+            "avg_age_days": None,
+            "median_age_days": None,
             "within_30d_count": 0,
             "within_30d_ratio": 0.0,
             "within_90d_count": 0,
             "within_90d_ratio": 0.0,
             "freshness_grade": "데이터 없음",
             "top_df": top_df,
+            "top_items": top_items,
+            "api_calls": 1,
         }
 
     ages_sorted = sorted(ages)
@@ -330,4 +349,6 @@ def analyze_top_blog_freshness(
         "within_90d_ratio": round(ratio_90, 1),
         "freshness_grade": grade,
         "top_df": top_df,
+        "top_items": top_items,
+        "api_calls": 1,
     }

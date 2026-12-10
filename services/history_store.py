@@ -1,19 +1,32 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
+import hashlib
 import json
 import os
 import sqlite3
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any
 import pandas as pd
 
 _BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_DB_PATH = os.path.join(_BASE_DIR, "data", "keyword_history.db")
+KST = timezone(timedelta(hours=9))
+
+
+@contextmanager
+def _db_conn(db_path: str):
+    """Open SQLite connection and guarantee explicit close() on exit (prevents Windows file locks)."""
+    conn = sqlite3.connect(db_path, timeout=15)
+    try:
+        yield conn
+    finally:
+        conn.close()
 
 
 def _ensure_db(db_path: str = DEFAULT_DB_PATH) -> str:
     os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
-    with sqlite3.connect(db_path) as conn:
+    with _db_conn(db_path) as conn:
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS search_history (
@@ -40,8 +53,105 @@ def _ensure_db(db_path: str = DEFAULT_DB_PATH) -> str:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_history_mode_kw ON search_history (mode, keyword)"
         )
+        # Separate cache table (role separation: history preserves snapshots, cache prevents redundant API calls)
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS analysis_cache (
+                cache_key TEXT PRIMARY KEY,
+                command TEXT NOT NULL,
+                keyword TEXT NOT NULL,
+                options_hash TEXT NOT NULL,
+                scoring_version TEXT NOT NULL,
+                collected_at TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_cache_cmd_kw ON analysis_cache (command, keyword)"
+        )
         conn.commit()
     return db_path
+
+
+def make_cache_key(
+    command: str,
+    keyword: str,
+    options: dict | None = None,
+    scoring_version: str = "2.1",
+) -> tuple[str, str]:
+    """Build deterministic (cache_key, options_hash) keyed by command, normalized keyword, options, and scoring version."""
+    norm_kw = " ".join((keyword or "").strip().lower().split())
+    opt_str = json.dumps(options or {}, sort_keys=True, ensure_ascii=False)
+    opt_hash = hashlib.sha256(opt_str.encode("utf-8")).hexdigest()[:16]
+    raw_key = f"{command}|{norm_kw}|{opt_hash}|{scoring_version}"
+    cache_key = hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
+    return cache_key, opt_hash
+
+
+def get_cached_analysis(
+    cache_key: str,
+    max_age_seconds: int,
+    db_path: str = DEFAULT_DB_PATH,
+) -> dict | None:
+    """Return {'collected_at': str, 'payload': dict} if cache entry exists and is within max_age_seconds."""
+    if max_age_seconds <= 0:
+        return None
+    _ensure_db(db_path)
+    with _db_conn(db_path) as conn:
+        row = conn.execute(
+            "SELECT collected_at, payload_json FROM analysis_cache WHERE cache_key = ?",
+            (cache_key,),
+        ).fetchone()
+    if not row:
+        return None
+    collected_at_str, payload_str = str(row[0]), str(row[1])
+    try:
+        collected_dt = datetime.fromisoformat(collected_at_str)
+        if collected_dt.tzinfo is None:
+            collected_dt = collected_dt.replace(tzinfo=KST)
+        now_dt = datetime.now(KST)
+        age_sec = (now_dt - collected_dt).total_seconds()
+        if age_sec > max_age_seconds or age_sec < -60:
+            return None
+        payload = json.loads(payload_str)
+        return {
+            "collected_at": collected_dt.isoformat(timespec="seconds"),
+            "age_seconds": round(max(0.0, age_sec), 1),
+            "payload": payload,
+        }
+    except Exception:
+        return None
+
+
+def set_cached_analysis(
+    cache_key: str,
+    command: str,
+    keyword: str,
+    options_hash: str,
+    scoring_version: str,
+    payload: dict,
+    collected_at: str | None = None,
+    db_path: str = DEFAULT_DB_PATH,
+) -> None:
+    """Store a successful analysis payload in analysis_cache (callers must NOT cache error payloads)."""
+    _ensure_db(db_path)
+    ts = collected_at or datetime.now(KST).isoformat(timespec="seconds")
+    payload_str = json.dumps(_serialize_obj(payload), ensure_ascii=False)
+    with _db_conn(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO analysis_cache (
+                cache_key, command, keyword, options_hash, scoring_version, collected_at, payload_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(cache_key) DO UPDATE SET
+                collected_at = excluded.collected_at,
+                payload_json = excluded.payload_json,
+                scoring_version = excluded.scoring_version
+            """,
+            (cache_key, command, keyword.strip(), options_hash, scoring_version, ts, payload_str),
+        )
+        conn.commit()
 
 
 def _serialize_obj(obj: Any) -> Any:
@@ -100,7 +210,7 @@ def save_history_entry(
     ts = searched_at or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     payload_str = json.dumps(_serialize_obj(payload or {}), ensure_ascii=False)
 
-    with sqlite3.connect(db_path) as conn:
+    with _db_conn(db_path) as conn:
         cur = conn.execute(
             """
             INSERT INTO search_history (
@@ -171,7 +281,7 @@ def list_history(
         "batch": "일괄분석",
     }
 
-    with sqlite3.connect(db_path) as conn:
+    with _db_conn(db_path) as conn:
         rows = conn.execute(sql, params).fetchall()
 
     records = []
@@ -204,7 +314,7 @@ def list_history(
 def get_history_detail(record_id: int, db_path: str = DEFAULT_DB_PATH) -> dict | None:
     """Load one full saved analysis snapshot (with restored DataFrames) by ID."""
     _ensure_db(db_path)
-    with sqlite3.connect(db_path) as conn:
+    with _db_conn(db_path) as conn:
         row = conn.execute(
             """
             SELECT
@@ -243,7 +353,7 @@ def get_history_detail(record_id: int, db_path: str = DEFAULT_DB_PATH) -> dict |
 
 def delete_history_entry(record_id: int, db_path: str = DEFAULT_DB_PATH) -> None:
     _ensure_db(db_path)
-    with sqlite3.connect(db_path) as conn:
+    with _db_conn(db_path) as conn:
         conn.execute("DELETE FROM search_history WHERE id = ?", (int(record_id),))
         conn.commit()
 
@@ -252,7 +362,7 @@ def prune_history(older_than_days: int = 30, db_path: str = DEFAULT_DB_PATH) -> 
     """Delete entries older than N days and return number of deleted rows."""
     _ensure_db(db_path)
     cutoff = (datetime.now() - timedelta(days=int(older_than_days))).strftime("%Y-%m-%d %H:%M:%S")
-    with sqlite3.connect(db_path) as conn:
+    with _db_conn(db_path) as conn:
         cur = conn.execute("DELETE FROM search_history WHERE searched_at < ?", (cutoff,))
         conn.commit()
         return int(cur.rowcount or 0)
@@ -260,14 +370,14 @@ def prune_history(older_than_days: int = 30, db_path: str = DEFAULT_DB_PATH) -> 
 
 def clear_all_history(db_path: str = DEFAULT_DB_PATH) -> None:
     _ensure_db(db_path)
-    with sqlite3.connect(db_path) as conn:
+    with _db_conn(db_path) as conn:
         conn.execute("DELETE FROM search_history")
         conn.commit()
 
 
 def get_history_stats(db_path: str = DEFAULT_DB_PATH) -> dict:
     _ensure_db(db_path)
-    with sqlite3.connect(db_path) as conn:
+    with _db_conn(db_path) as conn:
         total = conn.execute("SELECT COUNT(*) FROM search_history").fetchone()[0]
         uniq_kw = conn.execute("SELECT COUNT(DISTINCT keyword) FROM search_history").fetchone()[0]
         oldest = conn.execute("SELECT MIN(searched_at) FROM search_history").fetchone()[0]
@@ -290,7 +400,7 @@ def get_history_stats(db_path: str = DEFAULT_DB_PATH) -> dict:
 def export_history_json(db_path: str = DEFAULT_DB_PATH) -> bytes:
     """Export all saved history records as UTF-8 JSON bytes for permanent backup."""
     _ensure_db(db_path)
-    with sqlite3.connect(db_path) as conn:
+    with _db_conn(db_path) as conn:
         rows = conn.execute(
             """
             SELECT
@@ -330,7 +440,7 @@ def import_history_json(raw_bytes: bytes, db_path: str = DEFAULT_DB_PATH) -> int
         return 0
 
     inserted = 0
-    with sqlite3.connect(db_path) as conn:
+    with _db_conn(db_path) as conn:
         for rec in records:
             ts = str(rec.get("searched_at") or "")
             mode = str(rec.get("mode") or "")

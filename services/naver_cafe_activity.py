@@ -76,6 +76,9 @@ def _extract_cafe_cards(html_chunk: str) -> list[dict]:
         d_m = re.search(r'<span class="sub"[^>]*>([^<]+)</span>', chunk)
         date_str = html_lib.unescape(d_m.group(1)).strip() if d_m else ""
 
+        s_m = re.search(r'class="dsc_link"[^>]*>(.*?)</a>', chunk, re.S)
+        summary = _strip_tags(s_m.group(1)) if s_m else ""
+
         if title or link:
             cards.append(
                 {
@@ -83,6 +86,7 @@ def _extract_cafe_cards(html_chunk: str) -> list[dict]:
                     "cafename": cafename,
                     "date": date_str,
                     "link": link,
+                    "summary": summary,
                 }
             )
     return cards
@@ -264,6 +268,17 @@ def analyze_naver_cafe_activity(
         }
         for idx, c in enumerate(top_source_cards[:10], start=1)
     ]
+    top_items = [
+        {
+            "rank": idx,
+            "title": c["title"],
+            "cafe_name": c["cafename"] or None,
+            "post_date": c["date"] or None,
+            "url": c["link"] or None,
+            "summary": c.get("summary") or None,
+        }
+        for idx, c in enumerate(top_source_cards[:10], start=1)
+    ]
     top_df = pd.DataFrame(top_rows, columns=["순위", "제목", "카페명", "작성일", "링크"])
 
     return {
@@ -279,4 +294,5 @@ def analyze_naver_cafe_activity(
         "total_docs": total_docs,
         "ncp_cafe_enabled": total_docs is not None,
         "top_df": top_df,
+        "top_items": top_items,
     }

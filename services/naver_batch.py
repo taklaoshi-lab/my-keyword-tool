@@ -43,7 +43,7 @@ def analyze_keywords_batch(
     delay: float = 0.08,
     progress_callback: Callable[[int, int, str], None] | None = None,
 ) -> pd.DataFrame:
-    """Batch-analyze multiple keywords for search volume, blog docs, saturation, and optional 30d volume."""
+    """Batch-analyze multiple keywords with explicit data-status and reliability tracking."""
     clean_kws = [kw.strip() for kw in keywords if kw and kw.strip()]
     if not clean_kws:
         return pd.DataFrame()
@@ -58,7 +58,8 @@ def analyze_keywords_batch(
     vol_lookup: dict[str, dict] = {}
     if not vol_df.empty:
         for _, row in vol_df.iterrows():
-            vol_lookup[str(row["키워드_정규화"])] = row.to_dict()
+            key_norm = str(row["키워드_정규화"]).replace(" ", "").lower()
+            vol_lookup[key_norm] = row.to_dict()
 
     method_label_map = {
         "exact": "정확",
@@ -74,24 +75,53 @@ def analyze_keywords_batch(
         if progress_callback:
             progress_callback(idx - 1, total_cnt, kw)
 
-        norm_key = kw.replace(" ", "")
-        ad_info = vol_lookup.get(norm_key, {})
-        pc_cnt = int(ad_info.get("PC검색량", 0))
-        mo_cnt = int(ad_info.get("모바일검색량", 0))
-        total_search = int(ad_info.get("총검색량", pc_cnt + mo_cnt))
-        comp_idx = str(ad_info.get("경쟁정도", "-"))
+        norm_key = kw.replace(" ", "").lower()
+        ad_info = vol_lookup.get(norm_key)
 
-        doc_count = get_blog_doc_count(
-            kw,
-            client_id=ncp_client_id,
-            client_secret=ncp_client_secret,
-            endpoint_url=endpoint_url,
+        if not ad_info:
+            pc_cnt = None
+            mo_cnt = None
+            total_search = None
+            search_status = "미확인"
+            comp_idx = "-"
+        else:
+            search_status = str(ad_info.get("검색량상태") or "정상")
+            raw_tot = ad_info.get("총검색량")
+            if raw_tot is None or pd.isna(raw_tot):
+                pc_cnt = None
+                mo_cnt = None
+                total_search = None
+            else:
+                pc_cnt = int(ad_info.get("PC검색량", 0))
+                mo_cnt = int(ad_info.get("모바일검색량", 0))
+                total_search = int(raw_tot)
+            comp_idx = str(ad_info.get("경쟁정도", "-"))
+
+        # Fetch cumulative blog doc count (with 1 automatic retry)
+        doc_count: int | None = None
+        for attempt in range(2):
+            try:
+                doc_count = get_blog_doc_count(
+                    kw,
+                    client_id=ncp_client_id,
+                    client_secret=ncp_client_secret,
+                    endpoint_url=endpoint_url,
+                )
+                break
+            except Exception:
+                if attempt == 0:
+                    time.sleep(0.3)
+
+        cum_sat = (
+            round(doc_count / max(total_search, 1), 2)
+            if (doc_count is not None and total_search is not None and total_search > 0)
+            else None
         )
-        cum_sat = round(doc_count / max(total_search, 1), 2)
 
         row_data: dict = {
             "입력순서": idx,
             "키워드": kw,
+            "검색량상태": search_status,
             "PC검색량": pc_cnt,
             "모바일검색량": mo_cnt,
             "총검색량": total_search,
@@ -99,25 +129,45 @@ def analyze_keywords_batch(
 
         est_30d_val: int | None = None
         if include_30d:
-            vol_30d = estimate_30d_blog_volume(
-                kw,
-                client_id=ncp_client_id,
-                client_secret=ncp_client_secret,
-                endpoint_url=endpoint_url,
-            )
-            est_30d_val = int(vol_30d["estimated_30d"])
-            row_data["최근30일발행량"] = est_30d_val
-            row_data["월간발행포화도"] = round(est_30d_val / max(total_search, 1), 2)
-            row_data["발행량구분"] = method_label_map.get(vol_30d["method"], "-")
+            vol_30d = None
+            for attempt in range(2):
+                try:
+                    vol_30d = estimate_30d_blog_volume(
+                        kw,
+                        client_id=ncp_client_id,
+                        client_secret=ncp_client_secret,
+                        endpoint_url=endpoint_url,
+                    )
+                    break
+                except Exception:
+                    if attempt == 0:
+                        time.sleep(0.3)
+
+            if vol_30d is not None:
+                est_30d_val = int(vol_30d["estimated_30d"])
+                row_data["최근30일발행량"] = est_30d_val
+                row_data["월간발행포화도"] = (
+                    round(est_30d_val / max(total_search, 1), 2)
+                    if (total_search is not None and total_search > 0)
+                    else None
+                )
+                row_data["발행량구분"] = method_label_map.get(vol_30d["method"], "-")
+                row_data["발행량신뢰도"] = str(vol_30d.get("reliability_label") or "-")
+            else:
+                row_data["최근30일발행량"] = None
+                row_data["월간발행포화도"] = None
+                row_data["발행량구분"] = "API오류"
+                row_data["발행량신뢰도"] = "조회 실패"
 
         row_data["블로그누적문서수"] = doc_count
         row_data["누적포화도"] = cum_sat
         row_data["광고경쟁정도"] = comp_idx
-        row_data["추천등급"] = grade_keyword_row(
+        row_data["간이등급"] = grade_keyword_row(
             total_search,
             doc_count,
             est_30d_val,
             ad_competition=comp_idx,
+            search_status=search_status,
         )
         rows.append(row_data)
 

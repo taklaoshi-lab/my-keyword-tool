@@ -21,6 +21,7 @@ _SERVICE_MODULES = (
     "services.history_store",
     "services.report_formatter",
     "services.naver_batch",
+    "services.keyword_analysis",
     "services.google_dataforseo",
     "services.google_serper",
 )
@@ -697,7 +698,7 @@ def render_ai_copy_section(
 
 def render_blog_cafe_comparison_card(
     main_keyword: str,
-    monthly_search_vol: int,
+    monthly_search_vol: int | None,
     vol_info: dict | None,
     cafe_info: dict | None,
 ) -> None:
@@ -708,15 +709,16 @@ def render_blog_cafe_comparison_card(
     b_30d = int(vol_info["estimated_30d"]) if vol_info else 0
     c_30d = int(cafe_info["estimated_30d"]) if cafe_info else 0
     total_30d = b_30d + c_30d
-    denom = max(monthly_search_vol, 1)
+    can_calc_sat = monthly_search_vol is not None and monthly_search_vol > 0
+    denom = monthly_search_vol if can_calc_sat else 1
 
-    b_sat_pct = b_30d / denom * 100.0
-    c_sat_pct = c_30d / denom * 100.0
-    t_sat_pct = total_30d / denom * 100.0
+    b_sat_pct = (b_30d / denom * 100.0) if can_calc_sat else None
+    c_sat_pct = (c_30d / denom * 100.0) if can_calc_sat else None
+    t_sat_pct = (total_30d / denom * 100.0) if can_calc_sat else None
 
-    b_tier, _ = classify_saturation_tier(b_sat_pct)
-    c_tier, _ = classify_saturation_tier(c_sat_pct)
-    t_tier, _ = classify_saturation_tier(t_sat_pct)
+    b_tier = classify_saturation_tier(b_sat_pct)[0] if b_sat_pct is not None else "보류 (검색량 미확인)"
+    c_tier = classify_saturation_tier(c_sat_pct)[0] if c_sat_pct is not None else "보류 (검색량 미확인)"
+    t_tier = classify_saturation_tier(t_sat_pct)[0] if t_sat_pct is not None else "보류 (검색량 미확인)"
 
     col_left, col_right = st.columns(2)
     with col_left:
@@ -768,7 +770,7 @@ def render_blog_cafe_comparison_card(
             s1, s2, s3 = st.columns(3)
             s1.metric(
                 "블로그 포화도",
-                f"{b_sat_pct:.2f}%" if vol_info else "-",
+                f"{b_sat_pct:.2f}%" if (vol_info and b_sat_pct is not None) else ("보류" if vol_info else "-"),
                 b_tier if vol_info else "-",
                 delta_color="off",
                 border=True,
@@ -776,7 +778,7 @@ def render_blog_cafe_comparison_card(
             )
             s2.metric(
                 "카페 포화도",
-                f"{c_sat_pct:.2f}%" if cafe_info else "-",
+                f"{c_sat_pct:.2f}%" if (cafe_info and c_sat_pct is not None) else ("보류" if cafe_info else "-"),
                 c_tier if cafe_info else "-",
                 delta_color="off",
                 border=True,
@@ -784,7 +786,7 @@ def render_blog_cafe_comparison_card(
             )
             s3.metric(
                 "전체 포화도",
-                f"{t_sat_pct:.2f}%",
+                f"{t_sat_pct:.2f}%" if t_sat_pct is not None else "보류",
                 t_tier,
                 delta_color="off",
                 border=True,
@@ -1330,60 +1332,81 @@ def render_batch_results_section(
     client_id: str,
     client_secret: str,
 ) -> None:
-    valid_df = batch_df[batch_df["총검색량"] > 0]
-    ref_df = valid_df if not valid_df.empty else batch_df
-
-    top_search_row = ref_df.loc[ref_df["총검색량"].idxmax()]
-    best_cum_row = ref_df.loc[ref_df["누적포화도"].idxmin()]
+    search_num = pd.to_numeric(batch_df["총검색량"], errors="coerce")
+    valid_df = batch_df[search_num.notna() & (search_num > 0)]
+    missing_cnt = int(search_num.isna().sum())
 
     b1, b2, b3, b4 = st.columns(4)
     b1.metric(
         "분석 완료 키워드",
         f"{len(batch_df)}개",
-        f"검색량 확인 {len(valid_df)}개",
-        delta_color="off",
-        border=True,
-        height="stretch",
-    )
-    b2.metric(
-        "최다 검색 키워드",
-        str(top_search_row["키워드"]),
-        f"월 {int(top_search_row['총검색량']):,}회",
-        delta_color="off",
-        border=True,
-        height="stretch",
-    )
-    if include_30d and "월간발행포화도" in ref_df.columns:
-        best_30d_row = ref_df.loc[ref_df["월간발행포화도"].idxmin()]
-        b3.metric(
-            "최저 월간발행포화도",
-            str(best_30d_row["키워드"]),
-            f"포화도 {best_30d_row['월간발행포화도']:.2f} (30일 {int(best_30d_row['최근30일발행량']):,}건)",
-            delta_color="off",
-            border=True,
-            height="stretch",
-        )
-    else:
-        avg_search = int(round(batch_df["총검색량"].mean())) if not batch_df.empty else 0
-        b3.metric(
-            "평균 월간 검색량",
-            f"{avg_search:,}",
-            "입력 키워드 전체 평균",
-            delta_color="off",
-            border=True,
-            height="stretch",
-        )
-    b4.metric(
-        "최저 누적포화도 (블루오션)",
-        str(best_cum_row["키워드"]),
-        f"누적 포화도 {best_cum_row['누적포화도']:.2f}",
+        f"확인 {len(valid_df)}개 · 미확인/오류 {missing_cnt}개" if missing_cnt > 0 else f"검색량 확인 {len(valid_df)}개",
         delta_color="off",
         border=True,
         height="stretch",
     )
 
+    if not valid_df.empty:
+        v_search = pd.to_numeric(valid_df["총검색량"], errors="coerce")
+        top_search_row = valid_df.loc[v_search.idxmax()]
+        b2.metric(
+            "최다 검색 키워드",
+            str(top_search_row["키워드"]),
+            f"월 {int(top_search_row['총검색량']):,}회",
+            delta_color="off",
+            border=True,
+            height="stretch",
+        )
+    else:
+        b2.metric("최다 검색 키워드", "-", "확인된 검색량 없음", delta_color="off", border=True, height="stretch")
+
+    if include_30d and "월간발행포화도" in valid_df.columns:
+        m_sat_num = pd.to_numeric(valid_df["월간발행포화도"], errors="coerce").dropna()
+        if not m_sat_num.empty:
+            best_30d_row = valid_df.loc[m_sat_num.idxmin()]
+            b3.metric(
+                "최저 월간발행포화도",
+                str(best_30d_row["키워드"]),
+                f"포화도 {float(best_30d_row['월간발행포화도']):.2f} (30일 {int(best_30d_row['최근30일발행량']):,}건)",
+                delta_color="off",
+                border=True,
+                height="stretch",
+            )
+        else:
+            b3.metric("최저 월간발행포화도", "-", "계산 가능 항목 없음", delta_color="off", border=True, height="stretch")
+    else:
+        valid_means = search_num.dropna()
+        avg_search = int(round(valid_means.mean())) if not valid_means.empty else 0
+        b3.metric(
+            "평균 월간 검색량",
+            f"{avg_search:,}",
+            "조회 성공 키워드 평균",
+            delta_color="off",
+            border=True,
+            height="stretch",
+        )
+
+    cum_sat_num = pd.to_numeric(valid_df["누적포화도"], errors="coerce").dropna() if not valid_df.empty else pd.Series(dtype=float)
+    if not cum_sat_num.empty:
+        best_cum_row = valid_df.loc[cum_sat_num.idxmin()]
+        b4.metric(
+            "최저 누적포화도 (블루오션)",
+            str(best_cum_row["키워드"]),
+            f"누적 포화도 {float(best_cum_row['누적포화도']):.2f}",
+            delta_color="off",
+            border=True,
+            height="stretch",
+        )
+    else:
+        b4.metric("최저 누적포화도 (블루오션)", "-", "계산 가능 항목 없음", delta_color="off", border=True, height="stretch")
+
     with st.container(border=True):
-        st.subheader("다중 키워드 비교 표", icon=":material/table_chart:")
+        st.subheader("다중 키워드 비교 표 (1차 후보 선별 · 간이등급)", icon=":material/table_chart:")
+        st.caption(
+            "이 표의 **간이등급**은 검색량·블로그 문서수·30일 발행량 기준의 1차 후보 선별 등급입니다. "
+            "최종 공략 키워드는 유망 후보를 **「네이버 키워드 분석」** 탭에서 종합 판정(카페·최신성·모바일 배치 반영)으로 최종 확인하세요. "
+            "`검색량상태`가 **미확인·API오류**인 행은 수요가 0이 아니라 조회 불가 상태이므로 빈 값(`-`)으로 표시됩니다."
+        )
         sort_options = ["총검색량 높은순"]
         if include_30d and "월간발행포화도" in batch_df.columns:
             sort_options.append("월간발행포화도 낮은순")
@@ -1401,13 +1424,13 @@ def render_batch_results_section(
 
         sorted_df = batch_df.copy()
         if sort_by == "총검색량 높은순":
-            sorted_df = sorted_df.sort_values("총검색량", ascending=False)
+            sorted_df = sorted_df.sort_values("총검색량", ascending=False, na_position="last")
         elif sort_by == "월간발행포화도 낮은순" and "월간발행포화도" in sorted_df.columns:
-            sorted_df = sorted_df.sort_values(["월간발행포화도", "총검색량"], ascending=[True, False])
+            sorted_df = sorted_df.sort_values(["월간발행포화도", "총검색량"], ascending=[True, False], na_position="last")
         elif sort_by == "누적포화도 낮은순":
-            sorted_df = sorted_df.sort_values(["누적포화도", "총검색량"], ascending=[True, False])
+            sorted_df = sorted_df.sort_values(["누적포화도", "총검색량"], ascending=[True, False], na_position="last")
         else:
-            sorted_df = sorted_df.sort_values("입력순서", ascending=True)
+            sorted_df = sorted_df.sort_values("입력순서", ascending=True, na_position="last")
 
         sorted_df = sorted_df.reset_index(drop=True)
 
@@ -1427,7 +1450,7 @@ def render_batch_results_section(
         st.dataframe(
             sorted_df,
             hide_index=True,
-            alt="다중 키워드 검색량, 최근 30일 발행량, 블로그 누적 문서수, 포화도 및 추천등급 비교 표",
+            alt="다중 키워드 검색량, 검색량상태, 최근 30일 발행량, 블로그 누적 문서수, 포화도 및 간이등급 비교 표",
             column_config=col_cfg,
         )
 
@@ -1442,18 +1465,37 @@ def render_batch_results_section(
         )
 
         with st.expander("AI에게 전달할 일괄 분석 결과 복사하기 (Ctrl+V용)", icon=":material/content_copy:"):
-            batch_prompt_on = st.toggle(
-                "AI TOP 3 추천 질문 문구 포함",
-                value=True,
-                key="batch_ai_prompt_toggle",
-            )
-            batch_report = build_batch_ai_report(
-                sorted_df,
-                include_ai_prompt=batch_prompt_on,
-                max_rows=30,
-            )
-            st.caption("오른쪽 위 **복사 아이콘(📋)**을 눌러 AI 채팅창에 `Ctrl+V`로 붙여넣으세요.")
-            st.code(batch_report, language="markdown")
+            bc_fmt, bc_prm = st.columns([1.6, 1.4], vertical_alignment="bottom")
+            with bc_fmt:
+                batch_copy_fmt = (
+                    st.segmented_control(
+                        "복사 형식",
+                        ["마크다운 표 (전체)", "JSON 데이터 (전체)"],
+                        default="마크다운 표 (전체)",
+                        key="batch_ai_copy_fmt",
+                    )
+                    or "마크다운 표 (전체)"
+                )
+            with bc_prm:
+                batch_prompt_on = st.toggle(
+                    "AI TOP 3 추천 질문 문구 포함",
+                    value=True,
+                    disabled=batch_copy_fmt != "마크다운 표 (전체)",
+                    key="batch_ai_prompt_toggle",
+                )
+            if batch_copy_fmt == "JSON 데이터 (전체)":
+                cols_json = [c for c in sorted_df.columns if c != "입력순서"]
+                batch_json = sorted_df[cols_json].to_json(orient="records", force_ascii=False, indent=2)
+                st.caption(f"총 **{len(sorted_df)}개 전체** JSON 데이터입니다. 자동화·AI 전달용으로 복사하세요.")
+                st.code(batch_json, language="json")
+            else:
+                batch_report = build_batch_ai_report(
+                    sorted_df,
+                    include_ai_prompt=batch_prompt_on,
+                    max_rows=None,
+                )
+                st.caption(f"총 **{len(sorted_df)}개 전체** 마크다운 리포트입니다. 오른쪽 위 **복사 아이콘(📋)**을 눌러 붙여넣으세요.")
+                st.code(batch_report, language="markdown")
 
     with st.container(border=True):
         st.subheader("선택 키워드 검색어 트렌드 비교 (최대 5개)", icon=":material/show_chart:")
@@ -1669,6 +1711,7 @@ with tab_naver:
                                 "PC검색량": 0,
                                 "모바일검색량": 0,
                                 "총검색량": 0,
+                                "검색량상태": "미확인",
                                 "경쟁정도": "-",
                             }
                         ]
@@ -1697,11 +1740,12 @@ with tab_naver:
                 target_df["포화도"] = (
                     target_df["블로그문서수"] / target_df["총검색량"].replace(0, 1)
                 ).round(2)
-                target_df["추천등급"] = [
+                target_df["간이등급"] = [
                     grade_keyword_row(
-                        int(r["총검색량"]),
+                        None if str(r.get("검색량상태", "정상")) == "미확인" else int(r["총검색량"]),
                         int(r["블로그문서수"]),
                         ad_competition=str(r.get("경쟁정도", "")),
+                        search_status=str(r.get("검색량상태", "정상")),
                     )
                     for _, r in target_df.iterrows()
                 ]
@@ -1788,7 +1832,9 @@ with tab_naver:
             except Exception:
                 serp_info = None
 
-        monthly_search_vol = int(m["총검색량"])
+        m_search_status = str(m.get("검색량상태", "정상"))
+        is_search_missing = m_search_status in ("미확인", "not_found", "api_error") or m_search_status.startswith("API오류")
+        monthly_search_vol = None if is_search_missing else int(m["총검색량"])
         eval_res = evaluate_keyword_opportunity(
             monthly_search=monthly_search_vol,
             doc_count=int(m["블로그문서수"]),
@@ -1797,6 +1843,7 @@ with tab_naver:
             serp_info=serp_info,
             cafe_info=cafe_info,
             ad_competition=str(m.get("경쟁정도", "")),
+            search_status=m_search_status,
         )
 
         # Auto-save freshly executed Naver analysis to permanent SQLite history (once per run)
@@ -1807,7 +1854,7 @@ with tab_naver:
                 comb_30 = (b30 or 0) + (c30 or 0)
                 sat_pct_val = (
                     round(comb_30 / max(monthly_search_vol, 1) * 100.0, 2)
-                    if (b30 is not None or c30 is not None)
+                    if (monthly_search_vol is not None and monthly_search_vol > 0 and (b30 is not None or c30 is not None))
                     else None
                 )
                 save_history_entry(
@@ -1819,7 +1866,7 @@ with tab_naver:
                     doc_count=int(m["블로그문서수"]),
                     saturation_pct=sat_pct_val,
                     grade=str(eval_res.get("grade_label", "-")),
-                    score=int(eval_res.get("score", 0)),
+                    score=eval_res.get("score"),
                     verdict=str(eval_res.get("one_line_verdict", "")),
                     payload={
                         "keyword": analysis["keyword"],
@@ -1838,14 +1885,27 @@ with tab_naver:
             except Exception:
                 pass
 
+        if str(m.get("검색량상태", "정상")) == "미확인":
+            st.warning(
+                "네이버 검색광고 API에서 이 키워드의 검색량 데이터가 반환되지 않았습니다 (**검색량 상태: 미확인**). "
+                "실제 검색 수요가 0인 것이 아니라 API 미등록/신조어일 수 있으니, 아래 자동완성·연관 키워드와 블로그/카페 발행량을 함께 참고하세요.",
+                icon=":material/help:",
+            )
+        elif "10회 미만" in str(m.get("검색량상태", "")):
+            st.info(
+                "네이버 검색광고 API가 `< 10`으로 반환한 구간이 포함되어 **10회 미만(추정치 5)** 으로 표시됩니다.",
+                icon=":material/info:",
+            )
+
         # 종합 공략 판정 배너
         with st.container(border=True):
             h_left, h_right = st.columns([3, 1], vertical_alignment="center")
             with h_left:
                 st.subheader(f"'{analysis['keyword']}' 핵심 지표 및 종합 판정", icon=":material/stars:")
             with h_right:
+                score_txt = f" · {eval_res['score']}점" if eval_res.get("score") is not None else ""
                 st.badge(
-                    f"{eval_res['grade_label']} · {eval_res['score']}점",
+                    f"{eval_res['grade_label']}{score_txt}",
                     icon=":material/verified:",
                     color=eval_res["badge_color"],
                 )
@@ -1853,6 +1913,13 @@ with tab_naver:
                 st.markdown(f"**한줄 판정:** {eval_res['one_line_verdict']}")
             if eval_res["reasons"]:
                 st.markdown("\n".join(f"- {reason}" for reason in eval_res["reasons"]))
+            dq_warnings = (eval_res.get("data_quality") or {}).get("warnings") or []
+            high_med_warns = [w for w in dq_warnings if w.get("severity") in ("high", "medium")]
+            if high_med_warns:
+                st.warning(
+                    "**데이터 품질 주의:** " + " / ".join(f"[{w['code']}] {w['message']}" for w in high_med_warns),
+                    icon=":material/report_problem:",
+                )
             if eval_res.get("breakdown"):
                 with st.expander("점수 산출 기준 · 항목별 배점 보기 (15단계 S+ ~ D-)", icon=":material/rule:"):
                     st.dataframe(
@@ -1868,21 +1935,21 @@ with tab_naver:
 
         monthly_sat_val = (
             vol_info["estimated_30d"] / max(monthly_search_vol, 1)
-            if vol_info
+            if (vol_info and monthly_search_vol is not None and monthly_search_vol > 0)
             else None
         )
         monthly_sat_txt = (
             f"{monthly_sat_val:.2f} ({monthly_sat_val * 100:.0f}%)"
             if monthly_sat_val is not None
-            else "-"
+            else ("보류 (미확인)" if is_search_missing else "-")
         )
 
         # 1행: 월간 총 검색량 | 최근 30일 발행량 | 월간 발행 포화도 | 광고 경쟁정도
         r1c1, r1c2, r1c3, r1c4 = st.columns(4)
         r1c1.metric(
             "월간 총 검색량",
-            f"{m['총검색량']:,}",
-            f"PC {m['PC검색량']:,} / MO {m['모바일검색량']:,}",
+            "미확인" if is_search_missing else f"{m['총검색량']:,}",
+            "API 미등록/조회불가" if is_search_missing else f"PC {m['PC검색량']:,} / MO {m['모바일검색량']:,}",
             delta_color="off",
             border=True,
             height="stretch",
@@ -1940,8 +2007,8 @@ with tab_naver:
         )
         r2c2.metric(
             "포화도 (누적문서수/검색량)",
-            f"{m['포화도']:.2f}",
-            "누적 기준 경쟁도",
+            "보류 (미확인)" if is_search_missing else f"{m['포화도']:.2f}",
+            "검색량 미확인으로 보류" if is_search_missing else "누적 기준 경쟁도",
             delta_color="off",
             border=True,
             height="stretch",
@@ -2046,13 +2113,14 @@ with tab_naver:
                 or "문서수 분석 표 (상위 N개)"
             )
 
+            grade_col = "간이등급" if "간이등급" in target_df.columns else "추천등급"
+            merge_cols = [c for c in ["키워드", "블로그문서수", "포화도", grade_col] if c in target_df.columns]
             if rel_view == "문서수 분석 표 (상위 N개)":
                 display_rel_df = target_df
             elif rel_view == "입력어 포함 세부 키워드만":
                 if isinstance(all_rel_df, pd.DataFrame) and not all_rel_df.empty and "세부포함" in all_rel_df.columns:
                     sub_lt = all_rel_df[all_rel_df["세부포함"]].drop(columns=["세부포함"]).copy()
-                    # Attach already-fetched blog doc counts/grades where available
-                    doc_lookup = target_df[["키워드", "블로그문서수", "포화도", "추천등급"]].drop_duplicates("키워드")
+                    doc_lookup = target_df[merge_cols].drop_duplicates("키워드")
                     display_rel_df = sub_lt.merge(doc_lookup, on="키워드", how="left")
                 else:
                     toks = [t.lower() for t in analysis["keyword"].split() if t.strip()]
@@ -2064,7 +2132,7 @@ with tab_naver:
             else:
                 if isinstance(all_rel_df, pd.DataFrame) and not all_rel_df.empty:
                     sub_all = all_rel_df.drop(columns=["세부포함"], errors="ignore").copy()
-                    doc_lookup = target_df[["키워드", "블로그문서수", "포화도", "추천등급"]].drop_duplicates("키워드")
+                    doc_lookup = target_df[merge_cols].drop_duplicates("키워드")
                     display_rel_df = sub_all.merge(doc_lookup, on="키워드", how="left")
                 else:
                     display_rel_df = target_df
@@ -2165,8 +2233,10 @@ with tab_batch:
                         if len(kw_list) > 1
                         else kw_list[0]
                     )
-                    top_vol = int(batch_df["총검색량"].max()) if "총검색량" in batch_df.columns and not batch_df.empty else None
-                    top_grade = str(batch_df["추천등급"].iloc[0]) if "추천등급" in batch_df.columns and not batch_df.empty else "-"
+                    s_nums = pd.to_numeric(batch_df["총검색량"], errors="coerce").dropna() if "총검색량" in batch_df.columns else pd.Series(dtype=float)
+                    top_vol = int(s_nums.max()) if not s_nums.empty else None
+                    g_col = "간이등급" if "간이등급" in batch_df.columns else "추천등급"
+                    top_grade = str(batch_df[g_col].iloc[0]) if g_col in batch_df.columns and not batch_df.empty else "-"
                     save_history_entry(
                         mode="batch",
                         keyword=batch_label,

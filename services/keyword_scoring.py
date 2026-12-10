@@ -2,6 +2,185 @@ from __future__ import annotations
 
 import pandas as pd
 
+SCORING_VERSION = "2.1"
+
+
+def normalize_search_status(status: str | None) -> str:
+    """Normalize Korean or English search-volume status strings to standard codes.
+
+    Standard codes: 'ok' | 'estimated' | 'not_found' | 'api_error' | 'not_requested'
+    """
+    raw = (status or "").strip()
+    low = raw.lower()
+    if low in ("ok", "정상", ""):
+        return "ok"
+    if low in ("estimated",) or "10회 미만" in raw or "추정" in raw:
+        return "estimated"
+    if low in ("not_found", "미확인"):
+        return "not_found"
+    if low in ("not_requested", "미요청"):
+        return "not_requested"
+    if low.startswith("api_error") or raw.startswith("API오류") or "오류" in raw:
+        return "api_error"
+    return "ok"
+
+
+def validate_keyword_data_quality(
+    monthly_search: int | None = None,
+    search_status: str = "ok",
+    doc_count: int | None = None,
+    vol_info: dict | None = None,
+    cafe_info: dict | None = None,
+    fresh_info: dict | None = None,
+    serp_info: dict | None = None,
+    partial_errors: list[str] | None = None,
+    requested_blog_total: bool = True,
+    requested_blog_30d: bool = False,
+    requested_cafe: bool = False,
+    requested_serp: bool = False,
+) -> dict:
+    """Inspect keyword metrics for inconsistencies, low reliability, and missing fields.
+
+    Never mutates or deletes raw data; returns structured quality warnings and missing fields.
+    """
+    norm_st = normalize_search_status(search_status)
+    warnings: list[dict] = []
+    missing_fields: list[str] = []
+
+    if monthly_search is None or norm_st in ("not_found", "api_error", "not_requested"):
+        missing_fields.append("search_volume.total")
+        warnings.append(
+            {
+                "code": "MISSING_SEARCH_VOLUME",
+                "severity": "high",
+                "message": f"월간 검색량이 확인되지 않아({norm_st}) 포화도 및 검색량 기반 등급 판정을 보류했습니다.",
+            }
+        )
+    elif monthly_search < 0:
+        warnings.append(
+            {
+                "code": "NEGATIVE_METRIC_VALUE",
+                "severity": "high",
+                "message": f"월간 검색량이 음수({monthly_search})로 비정상 값입니다.",
+            }
+        )
+    elif norm_st == "estimated":
+        warnings.append(
+            {
+                "code": "INCONSISTENT_SOURCE_SCOPE",
+                "severity": "low",
+                "message": "네이버 검색광고 API가 10회 미만('< 10')으로 반환해 추정치(5)로 계산되었으므로 포화도 해석에 주의가 필요합니다.",
+            }
+        )
+
+    if doc_count is None:
+        if requested_blog_total:
+            missing_fields.append("competition.blog_total")
+    elif doc_count < 0:
+        warnings.append(
+            {
+                "code": "NEGATIVE_METRIC_VALUE",
+                "severity": "high",
+                "message": f"블로그 누적 문서수가 음수({doc_count})로 비정상 값입니다.",
+            }
+        )
+
+    if vol_info:
+        blog_30d = vol_info.get("estimated_30d")
+        method = str(vol_info.get("method") or "")
+        sample_days = vol_info.get("sample_days")
+        if blog_30d is not None and blog_30d < 0:
+            warnings.append(
+                {
+                    "code": "NEGATIVE_METRIC_VALUE",
+                    "severity": "high",
+                    "message": f"최근 30일 블로그 발행량이 음수({blog_30d})로 비정상 값입니다.",
+                }
+            )
+        if blog_30d is not None and doc_count is not None and doc_count >= 0 and blog_30d > doc_count:
+            warnings.append(
+                {
+                    "code": "VOLUME_EXCEEDS_TOTAL_DOCS",
+                    "severity": "high",
+                    "message": (
+                        f"최근 30일 블로그 발행량({blog_30d:,}건)이 누적 문서수({doc_count:,}건)를 초과했습니다. "
+                        "단기 표본 역산 오차 또는 검색 색인 범위 차이이므로 포화도·등급 해석에 주의하세요."
+                    ),
+                }
+            )
+        if method == "capped_high" or (method == "extrapolated" and sample_days is not None and float(sample_days) <= 3.0):
+            warnings.append(
+                {
+                    "code": "LOW_ESTIMATION_RELIABILITY",
+                    "severity": "medium",
+                    "message": (
+                        f"최근 30일 블로그 발행량이 단기 표본({sample_days}일 · {vol_info.get('reliability_label', '')}) "
+                        "기반 추정치이므로 변동 오차가 클 수 있습니다."
+                    ),
+                }
+            )
+    elif requested_blog_30d:
+        missing_fields.append("competition.blog_30d")
+
+    if cafe_info:
+        c_method = str(cafe_info.get("method") or "")
+        c_days = cafe_info.get("sample_days")
+        if vol_info:
+            warnings.append(
+                {
+                    "code": "INCONSISTENT_SOURCE_SCOPE",
+                    "severity": "low",
+                    "message": (
+                        "블로그 30일 발행량(NCP 공식 블로그 API)과 카페 30일 발행량(네이버 웹 카페 검색 노출 기준)은 "
+                        "수집 출처와 필터링 범위가 서로 다릅니다."
+                    ),
+                }
+            )
+        if c_method == "capped_high" or (c_method == "extrapolated" and c_days is not None and float(c_days) < 3.0):
+            warnings.append(
+                {
+                    "code": "LOW_ESTIMATION_RELIABILITY",
+                    "severity": "medium",
+                    "message": (
+                        f"최근 30일 카페 발행량이 단기 표본({c_days}일 · {cafe_info.get('reliability_label', '')}) "
+                        "기반 추정치이므로 참고용으로만 활용하세요."
+                    ),
+                }
+            )
+    elif requested_cafe:
+        missing_fields.append("competition.cafe_30d")
+
+    if requested_serp and not serp_info:
+        missing_fields.append("serp")
+
+    if fresh_info is None and requested_blog_30d:
+        missing_fields.append("top_blogs")
+
+    if partial_errors:
+        warnings.append(
+            {
+                "code": "API_PARTIAL_FAILURE",
+                "severity": "medium",
+                "message": f"일부 하위 분석 API 호출이 실패했습니다 ({len(partial_errors)}건): {'; '.join(partial_errors[:3])}",
+            }
+        )
+
+    # Deduplicate warning codes while keeping distinct messages
+    seen_pairs: set[tuple[str, str]] = set()
+    unique_warnings: list[dict] = []
+    for w in warnings:
+        pair = (w["code"], w["message"])
+        if pair not in seen_pairs:
+            seen_pairs.add(pair)
+            unique_warnings.append(w)
+
+    return {
+        "warnings": unique_warnings,
+        "warning_codes": list(dict.fromkeys(w["code"] for w in unique_warnings)),
+        "missing_fields": list(dict.fromkeys(missing_fields)),
+        "has_high_severity_warning": any(w["severity"] == "high" for w in unique_warnings),
+    }
+
 
 def _grade_from_score(score: int) -> tuple[str, str, str]:
     """Return (grade_code, grade_label, badge_color) on a BlackKiwi-style 15-tier scale (S+ ~ D-)."""
@@ -36,15 +215,109 @@ def _grade_from_score(score: int) -> tuple[str, str, str]:
     return "D-", "D- (비추천)", "red"
 
 
-def grade_keyword_row(
-    monthly_search: int,
-    doc_count: int,
+def evaluate_preliminary_keyword(
+    monthly_search: int | None,
+    doc_count: int | None,
     est_30d: int | None = None,
     ad_competition: str | None = None,
-) -> str:
-    """Fast per-row keyword opportunity grade (15-tier S+ ~ D-) for Naver tables."""
+    search_status: str = "ok",
+    vol_info: dict | None = None,
+    partial_errors: list[str] | None = None,
+) -> dict:
+    """Structured preliminary screening evaluation (간이 평가) used by batch, related tables, and CLI."""
+    norm_st = normalize_search_status(search_status)
+    eff_vol_info = vol_info if vol_info is not None else (
+        {"estimated_30d": est_30d, "method": "unknown"} if est_30d is not None else None
+    )
+    dq = validate_keyword_data_quality(
+        monthly_search=monthly_search,
+        search_status=norm_st,
+        doc_count=doc_count,
+        vol_info=eff_vol_info,
+        partial_errors=partial_errors,
+    )
+
+    used_metrics: list[str] = []
+    missing_metrics: list[str] = ["cafe_30d", "top_blog_freshness", "mobile_serp_layout"]
+
+    if norm_st == "api_error":
+        return {
+            "type": "preliminary",
+            "grade": "ERROR",
+            "grade_label": "오류 (재조회 필요)",
+            "score": None,
+            "badge_color": "red",
+            "scoring_version": SCORING_VERSION,
+            "used_metrics": used_metrics,
+            "missing_metrics": ["search_volume"] + missing_metrics,
+            "reasons": ["검색량 API 호출 오류로 간이 등급 판정을 보류했습니다."],
+            "data_quality": dq,
+        }
+
+    if monthly_search is None or norm_st in ("not_found", "not_requested"):
+        return {
+            "type": "preliminary",
+            "grade": "PENDING",
+            "grade_label": "미확인 (검색량 없음)",
+            "score": None,
+            "badge_color": "gray",
+            "scoring_version": SCORING_VERSION,
+            "used_metrics": used_metrics,
+            "missing_metrics": ["search_volume"] + missing_metrics,
+            "reasons": ["검색량이 미확인 상태이므로 간이 등급 판정을 보류했습니다."],
+            "data_quality": dq,
+        }
+
+    if doc_count is None:
+        return {
+            "type": "preliminary",
+            "grade": "PENDING",
+            "grade_label": "판정 보류 (문서수 없음)",
+            "score": None,
+            "badge_color": "gray",
+            "scoring_version": SCORING_VERSION,
+            "used_metrics": ["monthly_search"],
+            "missing_metrics": ["blog_total_docs", "blog_30d"] + missing_metrics,
+            "reasons": ["블로그 누적 문서수가 없어 간이 등급 판정을 보류했습니다."],
+            "data_quality": dq,
+        }
+
+    used_metrics.extend(["monthly_search", "blog_total_docs"])
+    if est_30d is not None:
+        used_metrics.append("blog_30d")
+    else:
+        missing_metrics.insert(0, "blog_30d")
+    if ad_competition and ad_competition != "-":
+        used_metrics.append("ad_competition")
+
+    if monthly_search == 0:
+        return {
+            "type": "preliminary",
+            "grade": "D-",
+            "grade_label": "D- (수요 없음)",
+            "score": 0,
+            "badge_color": "red",
+            "scoring_version": SCORING_VERSION,
+            "used_metrics": used_metrics,
+            "missing_metrics": missing_metrics,
+            "reasons": ["월간 검색량이 실제 0회로 확인되었습니다."],
+            "data_quality": dq,
+        }
+
     if monthly_search <= 10:
-        return "D- (수요 미미)"
+        lbl = "D- (10회 미만)" if norm_st == "estimated" else "D- (수요 미미)"
+        return {
+            "type": "preliminary",
+            "grade": "D-",
+            "grade_label": lbl,
+            "score": 8,
+            "badge_color": "red",
+            "scoring_version": SCORING_VERSION,
+            "used_metrics": used_metrics,
+            "missing_metrics": missing_metrics,
+            "reasons": ["월간 검색량이 10회 이하로 매우 적습니다."],
+            "data_quality": dq,
+        }
 
     # Demand score (0-35)
     if monthly_search >= 5000:
@@ -80,8 +353,9 @@ def grade_keyword_row(
     elif doc_count >= 30_000:
         cum_pts = min(cum_pts, 14)
 
-    # 30-day monthly saturation score (0-30), aligned with BlackKiwi saturation benchmarks
-    # (<5% 매우 낮음, 5~10% 낮음, 10~30% 보통, 30~50% 높음, 50~100% 매우 높음, 100%+ 과포화)
+    reasons: list[str] = [f"월간 검색량 {monthly_search:,}회 · 누적 포화도 {cum_sat:.2f} ({doc_count:,}건)"]
+
+    # 30-day monthly saturation score (0-30)
     if est_30d is not None:
         m_sat = est_30d / max(monthly_search, 1)
         if m_sat < 0.05:
@@ -97,6 +371,7 @@ def grade_keyword_row(
         else:
             m_pts = 1
         total = demand_pts + cum_pts + m_pts
+        reasons.append(f"블로그 30일 발행 포화도 {m_sat * 100:.1f}% ({est_30d:,}건)")
     else:
         total = int(round((demand_pts + cum_pts) / 70.0 * 100.0))
 
@@ -109,8 +384,37 @@ def grade_keyword_row(
             total -= 3
 
     total = max(0, min(100, total))
-    _, label, _ = _grade_from_score(total)
-    return label
+    grade_code, grade_label, badge_color = _grade_from_score(total)
+    return {
+        "type": "preliminary",
+        "grade": grade_code,
+        "grade_label": grade_label,
+        "score": total,
+        "badge_color": badge_color,
+        "scoring_version": SCORING_VERSION,
+        "used_metrics": used_metrics,
+        "missing_metrics": missing_metrics,
+        "reasons": reasons,
+        "data_quality": dq,
+    }
+
+
+def grade_keyword_row(
+    monthly_search: int | None,
+    doc_count: int | None,
+    est_30d: int | None = None,
+    ad_competition: str | None = None,
+    search_status: str = "정상",
+) -> str:
+    """Fast per-row screening grade label (간이 평가) delegating to evaluate_preliminary_keyword."""
+    res = evaluate_preliminary_keyword(
+        monthly_search=monthly_search,
+        doc_count=doc_count,
+        est_30d=est_30d,
+        ad_competition=ad_competition,
+        search_status=search_status,
+    )
+    return str(res["grade_label"])
 
 
 def classify_saturation_tier(sat_pct: float) -> tuple[str, str]:
@@ -129,15 +433,110 @@ def classify_saturation_tier(sat_pct: float) -> tuple[str, str]:
 
 
 def evaluate_keyword_opportunity(
-    monthly_search: int,
-    doc_count: int,
+    monthly_search: int | None,
+    doc_count: int | None,
     vol_info: dict | None = None,
     fresh_info: dict | None = None,
     serp_info: dict | None = None,
     cafe_info: dict | None = None,
     ad_competition: str | None = None,
+    search_status: str = "ok",
+    partial_errors: list[str] | None = None,
 ) -> dict:
-    """Compute comprehensive 0-100 Naver keyword opportunity score (15-tier S+ ~ D-)."""
+    """Compute comprehensive 0-100 Naver keyword opportunity score (15-tier S+ ~ D-).
+
+    Withholds grade (`grade="PENDING"`, `score=None`) when search volume is missing/unconfirmed
+    instead of silently treating missing data as 0 searches. Preserves true 0 when status == 'ok'.
+    """
+    norm_st = normalize_search_status(search_status)
+    dq = validate_keyword_data_quality(
+        monthly_search=monthly_search,
+        search_status=norm_st,
+        doc_count=doc_count,
+        vol_info=vol_info,
+        cafe_info=cafe_info,
+        fresh_info=fresh_info,
+        serp_info=serp_info,
+        partial_errors=partial_errors,
+        requested_blog_30d=True,
+        requested_cafe=True,
+        requested_serp=True,
+    )
+
+    used_metrics: list[str] = []
+    missing_metrics: list[str] = []
+    if monthly_search is not None and norm_st in ("ok", "estimated"):
+        used_metrics.append("monthly_search")
+    else:
+        missing_metrics.append("monthly_search")
+    if doc_count is not None:
+        used_metrics.append("blog_total_docs")
+    else:
+        missing_metrics.append("blog_total_docs")
+    if vol_info:
+        used_metrics.append("blog_30d")
+    else:
+        missing_metrics.append("blog_30d")
+    if cafe_info:
+        used_metrics.append("cafe_30d")
+    else:
+        missing_metrics.append("cafe_30d")
+    if fresh_info and fresh_info.get("count", 0) > 0:
+        used_metrics.append("top_blog_freshness")
+    else:
+        missing_metrics.append("top_blog_freshness")
+    if serp_info and isinstance(serp_info.get("mobile"), dict):
+        used_metrics.append("mobile_serp_layout")
+    else:
+        missing_metrics.append("mobile_serp_layout")
+
+    if monthly_search is None or norm_st in ("not_found", "api_error", "not_requested"):
+        pending_lbl = (
+            "판정 보류 (검색량 API 오류)"
+            if norm_st == "api_error"
+            else "판정 보류 (검색량 미확인)"
+        )
+        return {
+            "type": "comprehensive",
+            "score": None,
+            "grade": "ERROR" if norm_st == "api_error" else "PENDING",
+            "grade_label": pending_lbl,
+            "badge_color": "red" if norm_st == "api_error" else "gray",
+            "scoring_version": SCORING_VERSION,
+            "used_metrics": used_metrics,
+            "missing_metrics": missing_metrics,
+            "one_line_verdict": (
+                "월간 검색량을 확인하지 못해 종합 등급 및 포화도 판정을 보류했습니다. "
+                "발행량·상위 블로그·자동완성·연관 키워드를 함께 참고하거나 재조회해 주세요."
+            ),
+            "reasons": [
+                f"월간 검색량 상태가 '{norm_st}'이므로 포화도 및 종합등급 계산을 보류했습니다."
+            ],
+            "breakdown": [],
+            "data_quality": dq,
+        }
+
+    if doc_count is None:
+        doc_count = 0
+
+    if monthly_search == 0 and norm_st == "ok":
+        return {
+            "type": "comprehensive",
+            "score": 0,
+            "grade": "D-",
+            "grade_label": "D- (수요 없음)",
+            "badge_color": "red",
+            "scoring_version": SCORING_VERSION,
+            "used_metrics": used_metrics,
+            "missing_metrics": missing_metrics,
+            "one_line_verdict": "월간 검색량이 실제 0회로 확인되어 단독 공략 수요가 없습니다.",
+            "reasons": ["월간 검색량이 실제 0회(정상 조회)로 확인되었습니다."],
+            "breakdown": [
+                {"평가 항목": "월간 검색량", "획득/배점": "0 / 25", "측정값": "0회 (정상 조회)", "판정": "수요 없음"}
+            ],
+            "data_quality": dq,
+        }
+
     reasons: list[str] = []
     breakdown: list[dict] = []
 
@@ -407,13 +806,18 @@ def evaluate_keyword_opportunity(
         one_line = "진입 어려움! 과포화이거나 수요가 적어 다른 틈새 키워드를 선택하는 편이 효율적입니다."
 
     return {
+        "type": "comprehensive",
         "score": total_score,
         "grade": grade_code,
         "grade_label": grade_label,
         "badge_color": badge_color,
+        "scoring_version": SCORING_VERSION,
+        "used_metrics": used_metrics,
+        "missing_metrics": missing_metrics,
         "one_line_verdict": one_line,
         "reasons": reasons[:4],
         "breakdown": breakdown,
+        "data_quality": dq,
     }
 
 
