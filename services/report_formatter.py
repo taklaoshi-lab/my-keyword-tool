@@ -66,8 +66,9 @@ def build_naver_ai_report(
         total_search = int(main_row.get("총검색량", 0))
         pc_cnt = int(main_row.get("PC검색량", 0))
         mo_cnt = int(main_row.get("모바일검색량", 0))
-        doc_cnt = int(main_row.get("블로그문서수", 0))
-        cum_sat = float(main_row.get("포화도", 0.0))
+        doc_cnt = int(main_row.get("블로그문서수") or 0)
+        raw_cum_sat = main_row.get("누적포화도", main_row.get("포화도"))
+        cum_sat = None if (raw_cum_sat is None or pd.isna(raw_cum_sat)) else float(raw_cum_sat)
         comp = str(main_row.get("경쟁정도", "-"))
 
         sec = [
@@ -105,7 +106,8 @@ def build_naver_ai_report(
                 )
             if cafe_info.get("total_docs") is not None:
                 sec.append(f"- **네이버 카페 누적 문서수:** {int(cafe_info['total_docs']):,}건")
-        sec.append(f"- **블로그 누적 문서수:** {doc_cnt:,}건 (누적 포화도 {cum_sat:.2f})")
+        cum_sat_txt = f"{cum_sat:.2f}" if cum_sat is not None else "보류(검색량 미확인)"
+        sec.append(f"- **블로그 누적 문서수:** {doc_cnt:,}건 (누적 포화도 {cum_sat_txt})")
         sec.append(f"- **네이버 검색광고 경쟁정도:** {comp}")
 
         if fresh_info and fresh_info.get("count", 0) > 0:

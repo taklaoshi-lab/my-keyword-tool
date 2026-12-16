@@ -272,6 +272,21 @@ def _cached_keyword_volumes(
     )
 
 
+@st.cache_data(ttl="10m", max_entries=256, show_spinner=False)
+def _cached_blog_30d_volume(
+    keyword: str,
+    endpoint_url: str,
+    _client_id: str,
+    _client_secret: str,
+) -> dict:
+    return estimate_30d_blog_volume(
+        keyword=keyword,
+        client_id=_client_id,
+        client_secret=_client_secret,
+        endpoint_url=endpoint_url,
+    )
+
+
 @st.cache_data(ttl="10m", max_entries=64, show_spinner=False)
 def _cached_blog_activity(
     keyword: str,
@@ -279,11 +294,11 @@ def _cached_blog_activity(
     _client_id: str,
     _client_secret: str,
 ) -> tuple[dict, dict]:
-    vol_info = estimate_30d_blog_volume(
+    vol_info = _cached_blog_30d_volume(
         keyword=keyword,
-        client_id=_client_id,
-        client_secret=_client_secret,
         endpoint_url=endpoint_url,
+        _client_id=_client_id,
+        _client_secret=_client_secret,
     )
     fresh_info = analyze_top_blog_freshness(
         keyword=keyword,
@@ -1631,12 +1646,12 @@ with tab_naver:
             )
         with col2:
             top_n = st.number_input(
-                "문서수 조회 개수",
+                "연관 조회 개수",
                 min_value=5,
                 max_value=50,
                 value=15,
                 step=5,
-                help="상위 N개 연관 키워드의 블로그 누적 문서수와 포화도를 조회합니다. 개수가 클수록 더 많은 키워드를 비교하지만 조회 시간이 조금 더 걸립니다.",
+                help="상위 N개 연관 키워드의 최근 30일 월간 블로그 발행량, 월간발행포화도, 누적 문서수, 누적포화도 및 간이등급을 조회합니다. 개수가 클수록 조회 시간이 조금 더 걸립니다.",
                 key="naver_top_n",
             )
         with col3:
@@ -1718,39 +1733,139 @@ with tab_naver:
                     )
 
                 target_df = pd.concat([exact_df, other_df], ignore_index=True)
-                doc_counts = []
-                progress = st.progress(0, text="블로그 문서수 수집 중...")
+                doc_counts: list[int | None] = []
+                est_30d_list: list[int | None] = []
+                monthly_sats: list[float | None] = []
+                cum_sats: list[float | None] = []
+                vol_methods: list[str] = []
+                vol_rels: list[str] = []
+                grades: list[str] = []
+                method_label_map = {
+                    "exact": "정확",
+                    "binary_exact": "정확",
+                    "extrapolated": "추정",
+                    "capped_high": "초고발행(3만+)",
+                }
+                progress = st.progress(0, text="연관 키워드 월간 블로그 발행량 · 문서수 수집 중...")
 
-                for idx, kw in enumerate(target_df["키워드"]):
+                total_rows = len(target_df)
+                for idx, row in target_df.iterrows():
+                    kw = str(row["키워드"])
                     query_kw = keyword.strip() if idx == 0 else kw
-                    doc_counts.append(
-                        get_blog_doc_count(
-                            query_kw,
-                            client_id=ncp_client_id,
-                            client_secret=ncp_client_secret,
-                            endpoint_url=ncp_blog_url,
+                    progress.progress(
+                        idx / max(total_rows, 1),
+                        text=f"월간 블로그 발행량 · 문서수 수집 중... ({idx + 1}/{total_rows} · {query_kw})",
+                    )
+
+                    # 1) 누적 블로그 문서수 (1회 자동 재시도)
+                    doc_cnt: int | None = None
+                    for attempt in range(2):
+                        try:
+                            doc_cnt = get_blog_doc_count(
+                                query_kw,
+                                client_id=ncp_client_id,
+                                client_secret=ncp_client_secret,
+                                endpoint_url=ncp_blog_url,
+                            )
+                            break
+                        except Exception:
+                            if attempt == 0:
+                                time.sleep(0.25)
+
+                    # 2) 최근 30일 월간 블로그 발행량 (캐시 활용 + 1회 자동 재시도)
+                    vol_30d: dict | None = None
+                    for attempt in range(2):
+                        try:
+                            vol_30d = _cached_blog_30d_volume(
+                                query_kw,
+                                ncp_blog_url,
+                                ncp_client_id,
+                                ncp_client_secret,
+                            )
+                            break
+                        except Exception:
+                            if attempt == 0:
+                                time.sleep(0.25)
+
+                    if doc_cnt is None and vol_30d is not None and vol_30d.get("total_docs") is not None:
+                        doc_cnt = int(vol_30d["total_docs"])
+
+                    search_st = str(row.get("검색량상태", "정상"))
+                    is_unconfirmed = (
+                        search_st in ("미확인", "not_found", "api_error")
+                        or search_st.startswith("API오류")
+                        or pd.isna(row.get("총검색량"))
+                    )
+                    total_search = None if is_unconfirmed else int(row["총검색량"])
+
+                    if vol_30d is not None:
+                        est_30d_val = int(vol_30d["estimated_30d"])
+                        vol_methods.append(method_label_map.get(vol_30d.get("method", ""), "-"))
+                        vol_rels.append(str(vol_30d.get("reliability_label") or "-"))
+                    else:
+                        est_30d_val = None
+                        vol_methods.append("API오류")
+                        vol_rels.append("조회 실패")
+
+                    m_sat = (
+                        round(est_30d_val / max(total_search, 1), 2)
+                        if (est_30d_val is not None and total_search is not None and total_search > 0)
+                        else None
+                    )
+                    c_sat = (
+                        round(doc_cnt / max(total_search, 1), 2)
+                        if (doc_cnt is not None and total_search is not None and total_search > 0)
+                        else None
+                    )
+
+                    doc_counts.append(doc_cnt)
+                    est_30d_list.append(est_30d_val)
+                    monthly_sats.append(m_sat)
+                    cum_sats.append(c_sat)
+                    grades.append(
+                        grade_keyword_row(
+                            total_search,
+                            doc_cnt,
+                            est_30d=est_30d_val,
+                            ad_competition=str(row.get("경쟁정도", "")),
+                            search_status=search_st,
                         )
                     )
-                    time.sleep(0.1)
-                    progress.progress((idx + 1) / len(target_df))
+                    time.sleep(0.06)
+                    progress.progress((idx + 1) / max(total_rows, 1))
 
                 progress.empty()
 
+                target_df["최근30일발행량"] = est_30d_list
+                target_df["월간발행포화도"] = monthly_sats
                 target_df["블로그문서수"] = doc_counts
-                target_df["포화도"] = (
-                    target_df["블로그문서수"] / target_df["총검색량"].replace(0, 1)
-                ).round(2)
-                target_df["간이등급"] = [
-                    grade_keyword_row(
-                        None if str(r.get("검색량상태", "정상")) == "미확인" else int(r["총검색량"]),
-                        int(r["블로그문서수"]),
-                        ad_competition=str(r.get("경쟁정도", "")),
-                        search_status=str(r.get("검색량상태", "정상")),
-                    )
-                    for _, r in target_df.iterrows()
+                target_df["누적포화도"] = cum_sats
+                target_df["간이등급"] = grades
+                target_df["발행량구분"] = vol_methods
+                target_df["발행량신뢰도"] = vol_rels
+
+                preferred_cols = [
+                    "키워드",
+                    "PC검색량",
+                    "모바일검색량",
+                    "총검색량",
+                    "최근30일발행량",
+                    "월간발행포화도",
+                    "블로그문서수",
+                    "누적포화도",
+                    "간이등급",
+                    "경쟁정도",
+                    "발행량구분",
+                    "발행량신뢰도",
+                    "검색량상태",
                 ]
+                ordered_cols = [c for c in preferred_cols if c in target_df.columns] + [
+                    c for c in target_df.columns if c not in preferred_cols and c != "검색량상태코드"
+                ]
+                target_df = target_df[ordered_cols]
 
                 main_row_dict = target_df.iloc[0].to_dict()
+                main_row_dict["포화도"] = main_row_dict.get("누적포화도")
 
                 payload = {
                     "keyword": keyword.strip(),
@@ -1835,9 +1950,11 @@ with tab_naver:
         m_search_status = str(m.get("검색량상태", "정상"))
         is_search_missing = m_search_status in ("미확인", "not_found", "api_error") or m_search_status.startswith("API오류")
         monthly_search_vol = None if is_search_missing else int(m["총검색량"])
+        raw_doc_cnt = m.get("블로그문서수")
+        main_doc_count = None if (raw_doc_cnt is None or pd.isna(raw_doc_cnt)) else int(raw_doc_cnt)
         eval_res = evaluate_keyword_opportunity(
             monthly_search=monthly_search_vol,
-            doc_count=int(m["블로그문서수"]),
+            doc_count=main_doc_count,
             vol_info=vol_info,
             fresh_info=fresh_info,
             serp_info=serp_info,
@@ -1863,7 +1980,7 @@ with tab_naver:
                     monthly_search=monthly_search_vol,
                     blog_30d=b30,
                     cafe_30d=c30,
-                    doc_count=int(m["블로그문서수"]),
+                    doc_count=main_doc_count,
                     saturation_pct=sat_pct_val,
                     grade=str(eval_res.get("grade_label", "-")),
                     score=eval_res.get("score"),
@@ -1995,7 +2112,7 @@ with tab_naver:
         r2c1, r2c2, r2c3, r2c4 = st.columns(4)
         r2c1.metric(
             "블로그 누적 문서수",
-            f"{m['블로그문서수']:,}",
+            f"{main_doc_count:,}" if main_doc_count is not None else "조회 실패",
             (
                 f"카페 누적 {int(cafe_total_docs):,}건"
                 if cafe_total_docs is not None
@@ -2005,10 +2122,12 @@ with tab_naver:
             border=True,
             height="stretch",
         )
+        cum_sat_raw = m.get("누적포화도", m.get("포화도"))
+        cum_sat_missing = is_search_missing or cum_sat_raw is None or pd.isna(cum_sat_raw)
         r2c2.metric(
             "포화도 (누적문서수/검색량)",
-            "보류 (미확인)" if is_search_missing else f"{m['포화도']:.2f}",
-            "검색량 미확인으로 보류" if is_search_missing else "누적 기준 경쟁도",
+            "보류 (미확인)" if cum_sat_missing else f"{float(cum_sat_raw):.2f}",
+            "검색량 미확인으로 보류" if cum_sat_missing else "누적 기준 경쟁도",
             delta_color="off",
             border=True,
             height="stretch",
@@ -2096,30 +2215,49 @@ with tab_naver:
         with st.container(border=True):
             all_rel_df = analysis.get("all_related_df")
             st.subheader(
-                f"연관 키워드 분석 (문서수 분석 {len(target_df)}개)",
+                f"연관 키워드 분석 (월간 발행량 · 문서수 분석 {len(target_df)}개)",
                 icon=":material/table_chart:",
+            )
+            st.caption(
+                "상위 연관 키워드의 **최근 30일 월간 블로그 발행량 · 월간발행포화도 · 누적 문서수 · 누적포화도**를 모두 반영해 간이등급을 산출합니다."
             )
             rel_view = (
                 st.segmented_control(
                     "연관 키워드 보기 방식",
                     [
-                        "문서수 분석 표 (상위 N개)",
+                        "월간발행량 · 문서수 분석 표 (상위 N개)",
                         "입력어 포함 세부 키워드만",
                         "광범위 연관 키워드 전체",
                     ],
-                    default="문서수 분석 표 (상위 N개)",
+                    default="월간발행량 · 문서수 분석 표 (상위 N개)",
                     key=f"rel_view_mode_{clean_input}",
                 )
-                or "문서수 분석 표 (상위 N개)"
+                or "월간발행량 · 문서수 분석 표 (상위 N개)"
             )
 
             grade_col = "간이등급" if "간이등급" in target_df.columns else "추천등급"
-            merge_cols = [c for c in ["키워드", "블로그문서수", "포화도", grade_col] if c in target_df.columns]
-            if rel_view == "문서수 분석 표 (상위 N개)":
+            merge_cols = [
+                c
+                for c in [
+                    "키워드",
+                    "최근30일발행량",
+                    "월간발행포화도",
+                    "블로그문서수",
+                    "누적포화도",
+                    "포화도",
+                    grade_col,
+                    "발행량구분",
+                    "발행량신뢰도",
+                ]
+                if c in target_df.columns
+            ]
+            if rel_view == "월간발행량 · 문서수 분석 표 (상위 N개)":
                 display_rel_df = target_df
             elif rel_view == "입력어 포함 세부 키워드만":
                 if isinstance(all_rel_df, pd.DataFrame) and not all_rel_df.empty and "세부포함" in all_rel_df.columns:
-                    sub_lt = all_rel_df[all_rel_df["세부포함"]].drop(columns=["세부포함"]).copy()
+                    sub_lt = all_rel_df[all_rel_df["세부포함"]].drop(
+                        columns=["세부포함", "검색량상태코드"], errors="ignore"
+                    ).copy()
                     doc_lookup = target_df[merge_cols].drop_duplicates("키워드")
                     display_rel_df = sub_lt.merge(doc_lookup, on="키워드", how="left")
                 else:
@@ -2131,14 +2269,16 @@ with tab_naver:
                     ].copy()
             else:
                 if isinstance(all_rel_df, pd.DataFrame) and not all_rel_df.empty:
-                    sub_all = all_rel_df.drop(columns=["세부포함"], errors="ignore").copy()
+                    sub_all = all_rel_df.drop(
+                        columns=["세부포함", "검색량상태코드"], errors="ignore"
+                    ).copy()
                     doc_lookup = target_df[merge_cols].drop_duplicates("키워드")
                     display_rel_df = sub_all.merge(doc_lookup, on="키워드", how="left")
                 else:
                     display_rel_df = target_df
 
             if display_rel_df.empty:
-                st.info("입력어를 모두 포함한 연관 키워드가 없습니다. '문서수 분석 표' 또는 '광범위 연관 키워드 전체'를 확인해 주세요.")
+                st.info("입력어를 모두 포함한 연관 키워드가 없습니다. '월간발행량 · 문서수 분석 표' 또는 '광범위 연관 키워드 전체'를 확인해 주세요.")
             else:
                 st.caption(f"현재 표시: **{len(display_rel_df):,}개** 키워드")
                 rel_col_cfg: dict = {
@@ -2146,15 +2286,21 @@ with tab_naver:
                     "모바일검색량": st.column_config.NumberColumn(format="%d"),
                     "총검색량": st.column_config.NumberColumn(format="%d"),
                 }
+                if "최근30일발행량" in display_rel_df.columns:
+                    rel_col_cfg["최근30일발행량"] = st.column_config.NumberColumn("월간블로그발행량(30일)", format="%d")
+                if "월간발행포화도" in display_rel_df.columns:
+                    rel_col_cfg["월간발행포화도"] = st.column_config.NumberColumn(format="%.2f")
                 if "블로그문서수" in display_rel_df.columns:
                     rel_col_cfg["블로그문서수"] = st.column_config.NumberColumn(format="%d")
+                if "누적포화도" in display_rel_df.columns:
+                    rel_col_cfg["누적포화도"] = st.column_config.NumberColumn(format="%.2f")
                 if "포화도" in display_rel_df.columns:
                     rel_col_cfg["포화도"] = st.column_config.NumberColumn(format="%.2f")
 
                 st.dataframe(
                     display_rel_df,
                     hide_index=True,
-                    alt="연관 키워드별 검색량, 블로그 문서수, 포화도, 광고 경쟁정도 및 추천등급 표",
+                    alt="연관 키워드별 검색량, 월간 블로그 발행량, 월간발행포화도, 누적 문서수, 누적포화도, 광고 경쟁정도 및 간이등급 표",
                     column_config=rel_col_cfg,
                 )
 
@@ -3016,10 +3162,16 @@ with tab_history:
                         border=True,
                         height="stretch",
                     )
+                    hm_cum_sat = hm.get("누적포화도", hm.get("포화도"))
+                    hm_cum_sat_txt = (
+                        f"누적 포화도 {float(hm_cum_sat):.2f}"
+                        if (hm_cum_sat is not None and not pd.isna(hm_cum_sat))
+                        else "누적 포화도 보류"
+                    )
                     hr1c3.metric(
                         "블로그 누적 문서수",
                         f"{int(hm.get('블로그문서수', 0)):,}",
-                        f"누적 포화도 {float(hm.get('포화도', 0)):.2f}",
+                        hm_cum_sat_txt,
                         delta_color="off",
                         border=True,
                         height="stretch",
@@ -3104,17 +3256,24 @@ with tab_history:
 
                     with ht_rel:
                         if not h_tdf.empty:
+                            hist_rel_cfg = {
+                                "PC검색량": st.column_config.NumberColumn(format="%d"),
+                                "모바일검색량": st.column_config.NumberColumn(format="%d"),
+                                "총검색량": st.column_config.NumberColumn(format="%d"),
+                                "블로그문서수": st.column_config.NumberColumn(format="%d"),
+                                "포화도": st.column_config.NumberColumn(format="%.2f"),
+                            }
+                            if "최근30일발행량" in h_tdf.columns:
+                                hist_rel_cfg["최근30일발행량"] = st.column_config.NumberColumn("월간블로그발행량(30일)", format="%d")
+                            if "월간발행포화도" in h_tdf.columns:
+                                hist_rel_cfg["월간발행포화도"] = st.column_config.NumberColumn(format="%.2f")
+                            if "누적포화도" in h_tdf.columns:
+                                hist_rel_cfg["누적포화도"] = st.column_config.NumberColumn(format="%.2f")
                             st.dataframe(
                                 h_tdf,
                                 hide_index=True,
                                 alt=f"{h_kw} 저장된 연관 키워드 표",
-                                column_config={
-                                    "PC검색량": st.column_config.NumberColumn(format="%d"),
-                                    "모바일검색량": st.column_config.NumberColumn(format="%d"),
-                                    "총검색량": st.column_config.NumberColumn(format="%d"),
-                                    "블로그문서수": st.column_config.NumberColumn(format="%d"),
-                                    "포화도": st.column_config.NumberColumn(format="%.2f"),
-                                },
+                                column_config=hist_rel_cfg,
                             )
                             st.download_button(
                                 label="이 기록 연관 키워드 CSV 다운로드",
