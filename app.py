@@ -79,7 +79,12 @@ from services.keyword_scoring import (
     evaluate_keyword_opportunity,
     grade_keyword_row,
 )
-from services.naver_ad import get_keyword_volumes, get_related_keywords
+from services.naver_ad import (
+    get_keyword_volumes,
+    get_related_keywords,
+    sanitize_api_key_value,
+    test_naver_ad_connection,
+)
 from services.naver_autocomplete import collect_autocomplete_keywords
 from services.naver_batch import (
     MAX_BATCH_KEYWORDS,
@@ -538,51 +543,132 @@ with st.sidebar:
 
     with st.expander("네이버 API 키 설정", icon=":material/key:", expanded=not _naver_keys_ready):
         if _IS_CLOUD:
-            st.caption("본인의 네이버 API 키를 입력하거나, 저장해 둔 키 파일(.json)로 1초 만에 불러오세요.")
+            st.caption("본인의 네이버 API 키 5개를 입력한 뒤 아래 적용 버튼을 누르거나, 저장해 둔 키 파일(.json)로 1초 만에 불러오세요.")
         else:
-            st.caption("한 번 저장하면 다음 실행부터 자동으로 불러옵니다.")
+            st.caption("5개 키를 입력한 뒤 아래 저장 버튼을 누르면 다음 실행부터 자동으로 불러옵니다.")
 
-        ad_customer_id = st.text_input(
-            "네이버 검색광고 CUSTOMER_ID",
-            autocomplete="off",
-            key="ad_customer_id",
-        )
-        ad_access_license = st.text_input(
-            "네이버 검색광고 ACCESS_LICENSE",
-            type="password",
-            autocomplete="new-password",
-            key="ad_access_license",
-        )
-        ad_secret_key = st.text_input(
-            "네이버 검색광고 SECRET_KEY",
-            type="password",
-            autocomplete="new-password",
-            key="ad_secret_key",
-        )
+        with st.form("naver_api_keys_form", border=False):
+            ad_customer_id_in = st.text_input(
+                "네이버 검색광고 CUSTOMER_ID",
+                autocomplete="off",
+                key="ad_customer_id",
+            )
+            ad_access_license_in = st.text_input(
+                "네이버 검색광고 ACCESS_LICENSE",
+                type="password",
+                autocomplete="new-password",
+                key="ad_access_license",
+            )
+            ad_secret_key_in = st.text_input(
+                "네이버 검색광고 SECRET_KEY",
+                type="password",
+                autocomplete="new-password",
+                key="ad_secret_key",
+            )
 
-        st.caption(
-            "NCP 콘솔 → `NAVER API HUB > Application > 인증 정보`의 "
-            "**Client ID**(10자리) · **Client Secret**(40자리)"
-        )
-        ncp_client_id = st.text_input(
-            "NCP Client ID",
-            placeholder="예: 영문/숫자 10자리",
-            autocomplete="off",
-            key="ncp_client_id",
-        )
-        ncp_client_secret = st.text_input(
-            "NCP Client Secret",
-            placeholder="예: 영문/숫자 40자리",
-            type="password",
-            autocomplete="new-password",
-            key="ncp_client_secret",
-        )
+            st.caption(
+                "NCP 콘솔 → `All Services > Application Services > NAVER API HUB > Application > 인증 정보`의 "
+                "**Client ID**(10자리) · **Client Secret**(40자리)"
+            )
+            ncp_client_id_in = st.text_input(
+                "NCP Client ID",
+                placeholder="예: 영문/숫자 10자리",
+                autocomplete="off",
+                key="ncp_client_id",
+            )
+            ncp_client_secret_in = st.text_input(
+                "NCP Client Secret",
+                placeholder="예: 영문/숫자 40자리",
+                type="password",
+                autocomplete="new-password",
+                key="ncp_client_secret",
+            )
 
-        ncp_blog_url = st.text_input(
-            "NCP 블로그 검색 URL",
-            autocomplete="off",
-            key="ncp_blog_url",
-        )
+            ncp_blog_url_in = st.text_input(
+                "NCP 블로그 검색 URL",
+                autocomplete="off",
+                key="ncp_blog_url",
+            )
+
+            save_naver_submitted = st.form_submit_button(
+                "네이버 API 키 적용하기" if _IS_CLOUD else "네이버 API 키 저장하기",
+                type="primary",
+                icon=":material/save:",
+                width="stretch",
+            )
+
+        if save_naver_submitted:
+            clean_ad_id = sanitize_api_key_value(ad_customer_id_in, numeric_only=True)
+            clean_ad_lic = sanitize_api_key_value(ad_access_license_in)
+            clean_ad_sec = sanitize_api_key_value(ad_secret_key_in)
+            clean_ncp_id = sanitize_api_key_value(ncp_client_id_in)
+            clean_ncp_sec = sanitize_api_key_value(ncp_client_secret_in)
+            clean_blog_url = (ncp_blog_url_in or "").strip() or DEFAULT_BLOG_SEARCH_URL
+
+            missing_labels = []
+            if not clean_ad_id:
+                missing_labels.append("CUSTOMER_ID")
+            if not clean_ad_lic:
+                missing_labels.append("ACCESS_LICENSE")
+            if not clean_ad_sec:
+                missing_labels.append("SECRET_KEY")
+            if not clean_ncp_id:
+                missing_labels.append("NCP Client ID")
+            if not clean_ncp_sec:
+                missing_labels.append("NCP Client Secret")
+
+            sanitized_changed = (
+                clean_ad_id != (ad_customer_id_in or "").strip()
+                or clean_ad_lic != (ad_access_license_in or "").strip()
+                or clean_ad_sec != (ad_secret_key_in or "").strip()
+                or clean_ncp_id != (ncp_client_id_in or "").strip()
+                or clean_ncp_sec != (ncp_client_secret_in or "").strip()
+            )
+            if sanitized_changed:
+                st.session_state["_pending_api_key_import"] = {
+                    "ad_customer_id": clean_ad_id,
+                    "ad_access_license": clean_ad_lic,
+                    "ad_secret_key": clean_ad_sec,
+                    "ncp_client_id": clean_ncp_id,
+                    "ncp_client_secret": clean_ncp_sec,
+                    "ncp_blog_url": clean_blog_url,
+                }
+
+            if not _IS_CLOUD:
+                if not os.path.exists(ENV_PATH):
+                    open(ENV_PATH, "a", encoding="utf-8").close()
+                set_key(ENV_PATH, "NAVER_AD_CUSTOMER_ID", clean_ad_id)
+                set_key(ENV_PATH, "NAVER_AD_ACCESS_LICENSE", clean_ad_lic)
+                set_key(ENV_PATH, "NAVER_AD_SECRET_KEY", clean_ad_sec)
+                set_key(ENV_PATH, "NCP_CLIENT_ID", clean_ncp_id)
+                set_key(ENV_PATH, "NCP_CLIENT_SECRET", clean_ncp_sec)
+                set_key(ENV_PATH, "NCP_BLOG_SEARCH_URL", clean_blog_url)
+                load_dotenv(ENV_PATH, override=True)
+
+            if missing_labels:
+                st.warning(f"아직 비어 있는 항목이 있습니다: {', '.join(missing_labels)}")
+            else:
+                st.toast(
+                    "네이버 API 키가 적용되었습니다." if _IS_CLOUD else ".env 파일에 네이버 API 키 5개가 저장되었습니다.",
+                    icon=":material/check_circle:",
+                )
+                st.session_state["_naver_save_feedback"] = (
+                    "키가 적용되었습니다! 아래에서 연결 테스트 및 키 파일(.json) 저장을 진행해 주세요."
+                    if _IS_CLOUD
+                    else ".env 파일에 5개 키가 모두 저장되었습니다! 아래 「API 연결 테스트」로 확인해 보세요."
+                )
+                st.rerun()
+
+        _save_msg = st.session_state.pop("_naver_save_feedback", None)
+        if _save_msg:
+            st.success(_save_msg)
+
+        ad_customer_id = sanitize_api_key_value(ad_customer_id_in, numeric_only=True)
+        ad_access_license = sanitize_api_key_value(ad_access_license_in)
+        ad_secret_key = sanitize_api_key_value(ad_secret_key_in)
+        ncp_client_id = sanitize_api_key_value(ncp_client_id_in)
+        ncp_client_secret = sanitize_api_key_value(ncp_client_secret_in)
+        ncp_blog_url = (ncp_blog_url_in or "").strip() or DEFAULT_BLOG_SEARCH_URL
 
     if _IS_PRO:
         with st.expander("구글 API 키 설정 (선택 · 하이브리드)", icon=":material/language:", expanded=False):
@@ -663,30 +749,22 @@ with st.sidebar:
         if _IS_PRO and _naver_keys_ready:
             st.caption("클라우드 배포 모드: 영구 API 키는 `Settings > Secrets`에서 자동 로드됩니다.")
     else:
-        if st.button(
-            "네이버 API 키 저장하기" if _IS_LITE else "모든 API 키 저장하기",
-            type="primary",
-            icon=":material/save:",
-            width="stretch",
-            key="save_keys_btn",
-        ):
-            if not os.path.exists(ENV_PATH):
-                open(ENV_PATH, "a", encoding="utf-8").close()
-            set_key(ENV_PATH, "NAVER_AD_CUSTOMER_ID", ad_customer_id.strip())
-            set_key(ENV_PATH, "NAVER_AD_ACCESS_LICENSE", ad_access_license.strip())
-            set_key(ENV_PATH, "NAVER_AD_SECRET_KEY", ad_secret_key.strip())
-            set_key(ENV_PATH, "NCP_CLIENT_ID", ncp_client_id.strip())
-            set_key(ENV_PATH, "NCP_CLIENT_SECRET", ncp_client_secret.strip())
-            set_key(ENV_PATH, "NCP_BLOG_SEARCH_URL", ncp_blog_url.strip())
-            if _IS_PRO:
+        if _IS_PRO:
+            if st.button(
+                "구글 API 키 저장하기 (.env)",
+                icon=":material/save:",
+                width="stretch",
+                key="save_google_keys_btn",
+            ):
+                if not os.path.exists(ENV_PATH):
+                    open(ENV_PATH, "a", encoding="utf-8").close()
                 set_key(ENV_PATH, "DATAFORSEO_LOGIN", dfs_login.strip())
                 set_key(ENV_PATH, "DATAFORSEO_PASSWORD", dfs_password.strip())
                 set_key(ENV_PATH, "SERPER_API_KEY", serper_api_key.strip())
-            load_dotenv(ENV_PATH, override=True)
-            st.toast(".env 파일에 API 키가 저장되었습니다.", icon=":material/check_circle:")
-            st.success(".env 파일에 저장되었습니다.")
+                load_dotenv(ENV_PATH, override=True)
+                st.toast(".env 파일에 구글 API 키가 저장되었습니다.", icon=":material/check_circle:")
+                st.success(".env 파일에 저장되었습니다.")
 
-        if _IS_PRO:
             with st.expander("모바일(Cloud) 영구 키 복사 (PC 전용)", icon=":material/smartphone:", expanded=False):
                 st.caption(
                     "아래 버튼으로 내 PC에 저장된 키를 Streamlit Cloud용 형식으로 한 번에 복사해 "
@@ -758,6 +836,23 @@ with st.sidebar:
         blog_vol_mode = "web_only" if _LITE_USE_JAN25 else "ncp_only"
 
     with st.expander("API 연결 테스트", icon=":material/network_check:", expanded=False):
+        if st.button(
+            "네이버 검색광고 API 테스트",
+            icon=":material/query_stats:",
+            width="stretch",
+            key="test_naver_ad_btn",
+        ):
+            with st.spinner("네이버 검색광고 API 연결 확인 중..."):
+                ad_diag = test_naver_ad_connection(
+                    customer_id=ad_customer_id,
+                    access_license=ad_access_license,
+                    secret_key=ad_secret_key,
+                )
+            if ad_diag["ok"]:
+                st.success(ad_diag["message"])
+            else:
+                st.error(ad_diag["message"])
+
         if st.button(
             "NCP 블로그 API 테스트",
             icon=":material/check:",

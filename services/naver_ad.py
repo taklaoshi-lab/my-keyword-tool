@@ -1,4 +1,5 @@
 import os
+import re
 import time
 import hmac
 import hashlib
@@ -7,6 +8,70 @@ import requests
 import pandas as pd
 
 BASE_URL = "https://api.searchad.naver.com"
+
+_LABEL_PREFIX_RE = re.compile(
+    r"^(?:CUSTOMER[_\s-]*ID|고객\s*ID|액세스\s*라이선스|엑세스\s*라이선스|ACCESS[_\s-]*LICENSE|"
+    r"비밀\s*키|SECRET[_\s-]*KEY|Client\s*ID|Client\s*Secret)\s*[:=\-]?\s*",
+    re.IGNORECASE,
+)
+
+
+def sanitize_api_key_value(raw: str | None, *, numeric_only: bool = False) -> str:
+    """Strip accidentally pasted Korean/English labels, colons, quotes, and whitespace from API keys."""
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    # Remove leading label text repeatedly if user/agent copied label + value together
+    for _ in range(3):
+        cleaned = _LABEL_PREFIX_RE.sub("", text).strip()
+        if cleaned == text:
+            break
+        text = cleaned
+    text = text.strip(" \t\r\n\"'")
+    # Remove any embedded Korean label characters or whitespace
+    if numeric_only:
+        digits = "".join(re.findall(r"\d+", text))
+        return digits if digits else text
+    # If multiple whitespace-separated tokens remain, keep the longest ASCII token (the actual key)
+    tokens = [t.strip(" \"':") for t in re.split(r"\s+", text) if t.strip()]
+    if len(tokens) > 1:
+        ascii_tokens = [t for t in tokens if t.isascii() and len(t) >= 6]
+        if ascii_tokens:
+            return max(ascii_tokens, key=len)
+    return text
+
+
+def test_naver_ad_connection(
+    customer_id: str | None = None,
+    access_license: str | None = None,
+    secret_key: str | None = None,
+) -> dict:
+    """Run a lightweight connectivity check against Naver Search Ad API (/keywordstool)."""
+    cid = sanitize_api_key_value(customer_id or os.getenv("NAVER_AD_CUSTOMER_ID"), numeric_only=True)
+    lic = sanitize_api_key_value(access_license or os.getenv("NAVER_AD_ACCESS_LICENSE"))
+    sec = sanitize_api_key_value(secret_key or os.getenv("NAVER_AD_SECRET_KEY"))
+    if not all([cid, lic, sec]):
+        return {
+            "ok": False,
+            "message": "네이버 검색광고 CUSTOMER_ID, ACCESS_LICENSE, SECRET_KEY 3개를 모두 입력해주세요.",
+        }
+    try:
+        df = get_related_keywords(
+            "테스트",
+            customer_id=cid,
+            access_license=lic,
+            secret_key=sec,
+            retries=0,
+        )
+        return {
+            "ok": True,
+            "message": f"네이버 검색광고 API 연결 성공! (연관 키워드 {len(df):,}개 확인)",
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "message": f"네이버 검색광고 API 연결 실패: {exc}",
+        }
 
 
 def _make_signature(timestamp: str, method: str, uri: str, secret_key: str) -> str:

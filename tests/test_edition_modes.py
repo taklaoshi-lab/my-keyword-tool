@@ -8,6 +8,7 @@ import pandas as pd
 from streamlit.testing.v1 import AppTest
 
 from services.history_store import SessionHistoryStore
+from services.naver_ad import sanitize_api_key_value
 
 ROOT = Path(__file__).resolve().parent.parent
 APP_FILE = str(ROOT / "app.py")
@@ -99,6 +100,23 @@ class TestEditionModesAndSessionHistory(unittest.TestCase):
         # Verify shared cloud session starts with clean isolated session store (0 records)
         self.assertIn("session_history_store", at.session_state)
         self.assertEqual(at.session_state["session_history_store"].get_stats()["total"], 0)
+
+    def test_sanitize_api_key_value_strips_accidental_korean_labels(self):
+        self.assertEqual(sanitize_api_key_value("CUSTOMER_ID: 4429081", numeric_only=True), "4429081")
+        self.assertEqual(sanitize_api_key_value("고객ID 4429081 ", numeric_only=True), "4429081")
+        self.assertEqual(
+            sanitize_api_key_value("엑세스라이선스 0100000000abcdef123456"),
+            "0100000000abcdef123456",
+        )
+        self.assertEqual(
+            sanitize_api_key_value("비밀키: AQAAAAD0xyz987654\n"),
+            "AQAAAAD0xyz987654",
+        )
+        self.assertEqual(
+            sanitize_api_key_value("Client ID: abcd123456"),
+            "abcd123456",
+        )
+        self.assertEqual(sanitize_api_key_value("  clean_key_value  "), "clean_key_value")
 
 
 if __name__ == "__main__":

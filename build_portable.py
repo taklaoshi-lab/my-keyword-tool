@@ -34,13 +34,73 @@ FORBIDDEN_FILES = {
     "launcher.log",
 }
 
-COPY_ROOT_FILES = [
+COPY_ROOT_FILES_PRO = [
     "app.py",
     "launcher.pyw",
+    "loading.html",
+    "create_shortcut.py",
+    "app_icon.ico",
     "requirements.txt",
     ".env.example",
     "API_키_5분_발급가이드.html",
 ]
+
+COPY_ROOT_FILES_LITE = [
+    "app.py",
+    "launcher.pyw",
+    "loading.html",
+    "create_shortcut.py",
+    "app_icon.ico",
+    "requirements.txt",
+    ".env.example",
+]
+
+LITE_ASIDE_PROMPT_TEXT = """나는 컴퓨터가 익숙하지 않고, 네이버 검색광고와 네이버 클라우드(NCP)에도 아직 가입이 안 되어 있을 수 있어.
+옆에서 친절하게 안내하면서 '네이버 키워드 분석기'용 무료 API 키 2종을 발급받고,
+키워드 분석기 화면에 자동으로 입력·저장·연결 테스트까지 끝내 줘.
+
+[중요 규칙]
+- 비밀번호 입력, 휴대폰 본인인증, 2단계 인증, 캡차, 약관 동의, 결제수단 등록 화면이 나오면
+  절대 임의로 진행하지 말고 그 화면에서 멈춰 줘.
+- 멈출 때는 내가 헷갈리지 않게 "지금 화면에서 무엇을 누르면 되는지" 쉬운 한국어 2~3줄로 설명해 주고,
+  내가 "완료"라고 말하면 다음 단계를 이어서 진행해 줘.
+- 키 값을 옮길 때 항목명('액세스 라이선스', '비밀키', 'CUSTOMER_ID' 등)이 섞이지 않도록 순수 키 값만 입력해 줘.
+
+[1단계: 네이버 검색광고 가입 및 API 발급 (무료 · 카드 불필요 · 약 2분)]
+1. 새 탭에서 https://searchad.naver.com 을 열어 줘.
+2. 아직 회원가입이 안 되어 있다면 회원가입 화면으로 이동한 뒤 멈추고 이렇게 안내해 줘:
+   - "사업자가 없어도 '개인(비사업자)'으로 무료 가입할 수 있습니다. 광고비 충전은 절대 하지 마시고 가입만 완료한 뒤 '완료'라고 말씀해 주세요."
+3. 가입/로그인이 완료되면 [광고시스템] → 상단 [도구] → [API 사용 관리]로 이동해 줘.
+4. 아직 발급 전이라면 이용약관 동의 화면에서 멈춰 내가 동의·신청하도록 안내해 줘.
+5. 발급된 화면에서 항목명 제외, 순수 값 3개만 정확히 확인해 줘:
+   - CUSTOMER_ID (숫자만)
+   - 액세스 라이선스 (ACCESS_LICENSE)
+   - 비밀키 (SECRET_KEY)
+
+[2단계: 네이버 클라우드 플랫폼(NCP) 가입 및 NAVER API HUB 발급 (무료 · 약 3분)]
+1. 새 탭에서 https://console.ncloud.com 을 열어 줘.
+2. 로그인이나 신규 회원가입/결제수단 등록이 필요하면 멈추고 이렇게 안내해 줘:
+   - "네이버 클라우드 가입 시 본인확인용 카드 등록이 필요하지만, 우리가 쓰는 검색·트렌드 API는 무료 한도 내에서 0원입니다. 가입·본인인증·카드 등록을 마친 뒤 '완료'라고 말씀해 주세요."
+3. ★ 중요: 콘솔 좌측 메뉴에서 비슷한 이름인 'AI·NAVER API'에 절대 들어가지 말고,
+   반드시 [All Services] → [Application Services] → [NAVER API HUB] → [Application]으로 이동해 줘.
+4. 약관 동의가 필요하면 멈춰서 나에게 요청해 줘.
+5. 기존 키워드 분석용 앱이 있으면 그대로 쓰고, 없으면 [Application 등록]을 눌러 아래대로 생성해 줘:
+   - Application 이름: my-keyword-tool
+   - 선택할 API: [검색] 블로그, 카페글 / [데이터랩] 검색어 트렌드, 쇼핑인사이트
+6. 생성된 Application의 [인증 정보]를 열어 Client ID(영문+숫자 10자리)와 Client Secret(40자리)을 확인해 줘.
+
+[3단계: 키워드 분석기 자동 입력 · 저장 · 검증]
+1. 현재 Aside 브라우저에 키워드 분석기 탭(http://localhost:8501)이 열려 있지 않다면,
+   새 탭으로 http://localhost:8501 을 직접 열어 줘. (다른 브라우저에 열려 있어도 이 주소로 바로 열려.)
+2. 왼쪽 사이드바의 [네이버 API 키 설정]을 열어 위 5개 순수 키 값을 각 칸에 정확히 입력해 줘.
+   (NCP 블로그 검색 URL은 기본값 그대로 유지)
+3. 입력칸 바로 아래의 [네이버 API 키 저장하기] 버튼을 클릭하고, "5개 키가 모두 저장되었습니다" 메시지가 뜨는지 확인해 줘.
+4. 페이지를 한 번 새로고침(F5)해서 사이드바가 '네이버 준비됨' 초록 배지로 유지되는지 확인해 줘.
+5. 사이드바 [API 연결 테스트]를 열어 아래 2개 버튼을 모두 눌러 성공을 확인해 줘:
+   - [네이버 검색광고 API 테스트] → 성공 확인
+   - [NCP 블로그 API 테스트] → 성공 확인
+6. 마지막으로 채팅창에는 비밀키 원문을 절대 노출하지 말고, 2가지 API 연결 테스트 성공 여부만 깔끔하게 알려 줘.
+"""
 
 
 def _download_cached(url: str, filename: str) -> str:
@@ -144,8 +204,9 @@ def _build_embedded_python(runtime_dir: str, force_rebuild_runtime: bool = False
 
 
 def _copy_app_files(bundle_dir: str, edition: str = "pro", lite_use_jan25: bool = False) -> None:
-    print(f"[4/5] 앱 소스 및 5분 발급 가이드 복사 중 (edition={edition}, 개인 키·로그 제외)...")
-    for rel in COPY_ROOT_FILES:
+    print(f"[4/5] 앱 소스 복사 중 (edition={edition}, 개인 키·로그 제외)...")
+    copy_list = COPY_ROOT_FILES_LITE if edition == "lite" else COPY_ROOT_FILES_PRO
+    for rel in copy_list:
         src = os.path.join(PROJECT_DIR, rel)
         if not os.path.exists(src):
             raise FileNotFoundError(f"필수 배포 파일이 없습니다: {src}")
@@ -193,58 +254,78 @@ def _copy_app_files(bundle_dir: str, edition: str = "pro", lite_use_jan25: bool 
         if fname.endswith(".py"):
             shutil.copy2(os.path.join(svc_src, fname), os.path.join(svc_dst, fname))
 
-    # Pure ASCII CRLF launcher batch file (zero Korean encoding bugs in cmd.exe)
-    _write_crlf(
-        os.path.join(bundle_dir, "Start_KeywordTool.bat"),
-        """@echo off
+    # Pure ASCII CRLF batch scripts (zero Korean encoding bugs in cmd.exe)
+    launcher_bat_content = """@echo off
 cd /d "%~dp0"
 start "" "%~dp0python_runtime\\pythonw.exe" "%~dp0launcher.pyw"
 exit /b 0
-""",
-    )
-
-    # Also provide a simple debug console launcher in case a user needs error logs
-    _write_crlf(
-        os.path.join(bundle_dir, "Start_KeywordTool_Console.bat"),
-        """@echo off
+"""
+    debug_bat_content = """@echo off
 cd /d "%~dp0"
 "%~dp0python_runtime\\python.exe" -m streamlit run "%~dp0app.py" --server.port=8501 --browser.gatherUsageStats=false
 pause
-""",
-    )
+"""
+    shortcut_bat_content = """@echo off
+cd /d "%~dp0"
+"%~dp0python_runtime\\python.exe" "%~dp0create_shortcut.py"
+echo.
+pause
+"""
 
-    # Create README_처음실행.txt (UTF-8 with BOM for Windows Notepad)
-    title_line = (
-        "  네이버 키워드 분석기 (Naver Lite 공유 에디션)"
-        if edition == "lite"
-        else "  나만의 키워드 분석기 (Portable Edition)"
-    )
-    extra_note = (
-        "4. 추후 업데이트 방법:\r\n"
-        "   * 새 버전을 받으시면 기존 폴더에 덮어쓰기 하셔도\r\n"
-        "     본인 API 키(.env)와 조사 기록(data 폴더)은 그대로 유지됩니다.\r\n"
-        if edition == "lite"
-        else ""
-    )
-    readme_txt = (
-        "==================================================\r\n"
-        f"{title_line}\r\n"
-        "==================================================\r\n\r\n"
-        "1. 처음 사용하시는 분은 먼저 아래 가이드를 열어\r\n"
-        "   무료 네이버 API 키를 5분 만에 발급받아 주세요:\r\n"
-        "   -> API_키_5분_발급가이드.html (더블클릭)\r\n\r\n"
-        "2. 프로그램 실행 방법:\r\n"
-        "   -> Start_KeywordTool.bat (더블클릭)\r\n"
-        "   * 파이썬 설치가 필요 없으며 2~5초 뒤 브라우저가 열립니다.\r\n"
-        "   * 만약 화면이 안 열리면 Start_KeywordTool_Console.bat 으로\r\n"
-        "     오류 메시지를 확인하실 수 있습니다.\r\n\r\n"
-        "3. 보안 & 기록 보관 안내:\r\n"
-        "   * 입력한 API 키는 이 폴더 안의 .env 파일에만 저장됩니다.\r\n"
-        "   * 조회한 키워드 기록은 data/keyword_history.db 에 영구 저장됩니다.\r\n\r\n"
-        f"{extra_note}"
-    )
-    with open(os.path.join(bundle_dir, "README_처음실행.txt"), "wb") as f:
-        f.write(b"\xef\xbb\xbf" + readme_txt.encode("utf-8"))
+    if edition == "lite":
+        _write_crlf(os.path.join(bundle_dir, "1_키워드분석기_실행.bat"), launcher_bat_content)
+        _write_crlf(os.path.join(bundle_dir, "2_바탕화면_바로가기_만들기.bat"), shortcut_bat_content)
+        _write_crlf(os.path.join(bundle_dir, "debug_console.bat"), debug_bat_content)
+
+        # Aside auto-setup prompt (UTF-8 with BOM for Windows Notepad)
+        prompt_crlf = LITE_ASIDE_PROMPT_TEXT.replace("\r\n", "\n").replace("\n", "\r\n")
+        with open(os.path.join(bundle_dir, "3_Aside_자동세팅_프롬프트.txt"), "wb") as f:
+            f.write(b"\xef\xbb\xbf" + prompt_crlf.encode("utf-8"))
+
+        readme_txt = (
+            "==================================================\r\n"
+            "  네이버 키워드 분석기 (무설치 PC 버전 · Naver Lite)\r\n"
+            "==================================================\r\n\r\n"
+            "[실행 방법 — 딱 3단계]\r\n"
+            "1. '1_키워드분석기_실행.bat' 파일을 더블클릭하세요.\r\n"
+            "   * 만약 파란색 'Windows의 PC 보호' 창이 뜨면\r\n"
+            "     [추가 정보] -> [실행]을 누르시면 됩니다 (최초 1회).\r\n"
+            "   * 2~5초 뒤 브라우저에 자동으로 화면이 열립니다.\r\n\r\n"
+            "2. 처음 1회만 네이버 무료 API 키 세팅:\r\n"
+            "   * '3_Aside_자동세팅_프롬프트.txt' 내용을 복사해\r\n"
+            "     Aside 브라우저에 붙여넣으면 자동으로 발급·입력·저장해 줍니다.\r\n"
+            "   * 한 번 저장하면 다음부터는 API 키를 다시 입력하지 않아도 됩니다!\r\n\r\n"
+            "3. 바탕화면 아이콘 만들기 (추천):\r\n"
+            "   * '2_바탕화면_바로가기_만들기.bat' 을 한 번만 더블클릭하면\r\n"
+            "     바탕화면에 전용 아이콘이 생깁니다.\r\n\r\n"
+            "[보안 및 업데이트 안내]\r\n"
+            "- API 키는 내 PC 폴더(.env)에만, 조사 기록은 data 폴더에만 영구 보관됩니다.\r\n"
+            "- 추후 새 버전을 받으시면 기존 폴더에 덮어쓰기해도 API 키와 조사 기록은 유지됩니다.\r\n"
+            "- 만약 화면이 안 열리면 'debug_console.bat'으로 오류를 확인하세요.\r\n"
+        )
+        with open(os.path.join(bundle_dir, "0_처음사용_안내.txt"), "wb") as f:
+            f.write(b"\xef\xbb\xbf" + readme_txt.encode("utf-8"))
+    else:
+        _write_crlf(os.path.join(bundle_dir, "Start_KeywordTool.bat"), launcher_bat_content)
+        _write_crlf(os.path.join(bundle_dir, "Start_KeywordTool_Console.bat"), debug_bat_content)
+        readme_txt = (
+            "==================================================\r\n"
+            "  나만의 키워드 분석기 (Portable Edition)\r\n"
+            "==================================================\r\n\r\n"
+            "1. 처음 사용하시는 분은 먼저 아래 가이드를 열어\r\n"
+            "   무료 네이버 API 키를 5분 만에 발급받아 주세요:\r\n"
+            "   -> API_키_5분_발급가이드.html (더블클릭)\r\n\r\n"
+            "2. 프로그램 실행 방법:\r\n"
+            "   -> Start_KeywordTool.bat (더블클릭)\r\n"
+            "   * 파이썬 설치가 필요 없으며 2~5초 뒤 브라우저가 열립니다.\r\n"
+            "   * 만약 화면이 안 열리면 Start_KeywordTool_Console.bat 으로\r\n"
+            "     오류 메시지를 확인하실 수 있습니다.\r\n\r\n"
+            "3. 보안 & 기록 보관 안내:\r\n"
+            "   * 입력한 API 키는 이 폴더 안의 .env 파일에만 저장됩니다.\r\n"
+            "   * 조회한 키워드 기록은 data/keyword_history.db 에 영구 저장됩니다.\r\n"
+        )
+        with open(os.path.join(bundle_dir, "README_처음실행.txt"), "wb") as f:
+            f.write(b"\xef\xbb\xbf" + readme_txt.encode("utf-8"))
 
 
 def _security_audit(bundle_dir: str) -> None:
@@ -273,13 +354,15 @@ def _pack_zip(bundle_dir: str, zip_path: str) -> None:
 
 def build_portable(edition: str = "pro", lite_use_jan25: bool = False, force_rebuild_runtime: bool = False) -> str:
     bundle_name = "MyKeywordTool_NaverLite" if edition == "lite" else BUNDLE_NAME
-    bundle_dir = os.path.join(RELEASE_DIR, bundle_name)
+    staging_root = os.path.join(PROJECT_DIR, "build", "staging")
+    bundle_dir = os.path.join(staging_root, bundle_name)
     zip_path = os.path.join(RELEASE_DIR, f"{bundle_name}.zip")
 
     print("==================================================")
     print(f"  나만의 키워드 분석기 — 포터블 PC 배포판 생성기 ({edition.upper()})")
     print("==================================================")
     os.makedirs(RELEASE_DIR, exist_ok=True)
+    os.makedirs(staging_root, exist_ok=True)
     if os.path.exists(bundle_dir):
         shutil.rmtree(bundle_dir)
     os.makedirs(bundle_dir, exist_ok=True)
