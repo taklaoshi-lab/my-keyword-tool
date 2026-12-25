@@ -70,6 +70,40 @@ def _ensure_db(db_path: str = DEFAULT_DB_PATH) -> str:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_cache_cmd_kw ON analysis_cache (command, keyword)"
         )
+        # Dual-engine comparison benchmark log (legacy NCP vs 2027-01-25 web patch)
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS blog_volume_benchmarks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                measured_at TEXT NOT NULL,
+                keyword TEXT NOT NULL,
+                source_context TEXT NOT NULL DEFAULT 'detail',
+                ncp_30d INTEGER,
+                ncp_method TEXT,
+                ncp_reliability TEXT,
+                ncp_total_docs INTEGER,
+                ncp_error TEXT,
+                web_30d INTEGER,
+                web_method TEXT,
+                web_reliability TEXT,
+                web_source TEXT,
+                web_total_docs INTEGER,
+                web_total_capped INTEGER DEFAULT 0,
+                web_error TEXT,
+                diff_abs INTEGER,
+                diff_pct REAL,
+                abs_err_pct REAL,
+                volume_tier TEXT,
+                status_note TEXT
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_bench_measured_at ON blog_volume_benchmarks (measured_at DESC)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_bench_kw ON blog_volume_benchmarks (keyword)"
+        )
         conn.commit()
     return db_path
 
@@ -480,3 +514,227 @@ def import_history_json(raw_bytes: bytes, db_path: str = DEFAULT_DB_PATH) -> int
             inserted += 1
         conn.commit()
     return inserted
+
+
+def save_blog_volume_benchmark(
+    comparison: dict,
+    source_context: str = "detail",
+    ncp_reliability: str | None = None,
+    web_reliability: str | None = None,
+    ncp_error: str | None = None,
+    web_error: str | None = None,
+    measured_at: str | None = None,
+    db_path: str = DEFAULT_DB_PATH,
+) -> int:
+    """Persist one legacy-NCP vs post-2027-01-25 web blog-volume comparison record."""
+    _ensure_db(db_path)
+    ts = measured_at or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with _db_conn(db_path) as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO blog_volume_benchmarks (
+                measured_at, keyword, source_context,
+                ncp_30d, ncp_method, ncp_reliability, ncp_total_docs, ncp_error,
+                web_30d, web_method, web_reliability, web_source, web_total_docs, web_total_capped, web_error,
+                diff_abs, diff_pct, abs_err_pct, volume_tier, status_note
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                ts,
+                str(comparison.get("keyword") or "").strip(),
+                str(source_context or "detail"),
+                comparison.get("ncp_30d"),
+                comparison.get("ncp_method"),
+                ncp_reliability,
+                comparison.get("ncp_total_docs"),
+                ncp_error,
+                comparison.get("web_30d"),
+                comparison.get("web_method"),
+                web_reliability,
+                comparison.get("web_source"),
+                comparison.get("web_total_docs"),
+                1 if comparison.get("web_total_capped") else 0,
+                web_error,
+                comparison.get("diff_abs"),
+                comparison.get("diff_pct"),
+                comparison.get("abs_err_pct"),
+                comparison.get("volume_tier"),
+                comparison.get("status_note"),
+            ),
+        )
+        conn.commit()
+        return int(cur.lastrowid)
+
+
+def list_blog_volume_benchmarks(
+    limit: int = 300,
+    search_text: str | None = None,
+    tier: str | None = None,
+    db_path: str = DEFAULT_DB_PATH,
+) -> pd.DataFrame:
+    """Return accumulated comparison records between legacy NCP and post-2027-01-25 web engine."""
+    _ensure_db(db_path)
+    clauses: list[str] = []
+    params: list[Any] = []
+    if search_text and search_text.strip():
+        clauses.append("keyword LIKE ?")
+        params.append(f"%{search_text.strip()}%")
+    if tier and tier != "전체":
+        clauses.append("volume_tier = ?")
+        params.append(tier)
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    sql = f"""
+        SELECT
+            id, measured_at, keyword, source_context, volume_tier,
+            ncp_30d, ncp_method, web_30d, web_method, web_source,
+            diff_abs, diff_pct, abs_err_pct, status_note, ncp_error, web_error
+        FROM blog_volume_benchmarks
+        {where_sql}
+        ORDER BY measured_at DESC, id DESC
+        LIMIT ?
+    """
+    params.append(int(limit))
+    with _db_conn(db_path) as conn:
+        rows = conn.execute(sql, params).fetchall()
+
+    records = [
+        {
+            "ID": int(r[0]),
+            "측정일시": str(r[1]),
+            "키워드": str(r[2]),
+            "구분": str(r[3]),
+            "규모구간": str(r[4] or "-"),
+            "기존NCP_30일": r[5],
+            "기존방식": str(r[6] or "-"),
+            "신규1/25_30일": r[7],
+            "신규방식": str(r[8] or "-"),
+            "신규소스": str(r[9] or "-"),
+            "차이(건)": r[10],
+            "차이(%)": r[11],
+            "절대오차(%)": r[12],
+            "비교메모": str(r[13] or ""),
+            "오류": str(r[14] or r[15] or ""),
+        }
+        for r in rows
+    ]
+    cols = [
+        "ID", "측정일시", "키워드", "구분", "규모구간",
+        "기존NCP_30일", "기존방식", "신규1/25_30일", "신규방식", "신규소스",
+        "차이(건)", "차이(%)", "절대오차(%)", "비교메모", "오류",
+    ]
+    return pd.DataFrame(records, columns=cols)
+
+
+def get_blog_volume_benchmark_summary(db_path: str = DEFAULT_DB_PATH) -> dict:
+    """Compute cumulative accuracy statistics comparing legacy NCP API vs post-2027-01-25 web engine."""
+    _ensure_db(db_path)
+    with _db_conn(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT
+                keyword, volume_tier, ncp_30d, ncp_method, web_30d, web_method,
+                diff_pct, abs_err_pct, ncp_error, web_error
+            FROM blog_volume_benchmarks
+            """
+        ).fetchall()
+
+    total_rows = len(rows)
+    unique_keywords = len({str(r[0]) for r in rows})
+    ncp_fail = sum(1 for r in rows if r[2] is None)
+    web_fail = sum(1 for r in rows if r[4] is None)
+
+    valid_errs: list[float] = []
+    valid_biases: list[float] = []
+    tier_buckets: dict[str, list[tuple[int, int, str, str, float, float]]] = {}
+
+    for r in rows:
+        _, tier, ncp_v, ncp_m, web_v, web_m, dpct, aerr, _, _ = r
+        if ncp_v is not None and web_v is not None and aerr is not None and dpct is not None:
+            aerr_f = float(aerr)
+            dpct_f = float(dpct)
+            valid_errs.append(aerr_f)
+            valid_biases.append(dpct_f)
+            t_key = str(tier or "미확인")
+            tier_buckets.setdefault(t_key, []).append(
+                (int(ncp_v), int(web_v), str(ncp_m or ""), str(web_m or ""), dpct_f, aerr_f)
+            )
+
+    valid_pairs = len(valid_errs)
+    if valid_pairs > 0:
+        sorted_errs = sorted(valid_errs)
+        mid = valid_pairs // 2
+        med_err = (
+            sorted_errs[mid]
+            if valid_pairs % 2 == 1
+            else (sorted_errs[mid - 1] + sorted_errs[mid]) / 2.0
+        )
+        mean_err = sum(valid_errs) / valid_pairs
+        mean_bias = sum(valid_biases) / valid_pairs
+        w10 = sum(1 for e in valid_errs if e <= 10.0) / valid_pairs * 100.0
+        w20 = sum(1 for e in valid_errs if e <= 20.0) / valid_pairs * 100.0
+    else:
+        med_err = None
+        mean_err = None
+        mean_bias = None
+        w10 = None
+        w20 = None
+
+    tier_order = ["100건 미만", "100~999건", "1,000~2,999건", "3,000~9,999건", "10,000건+", "미확인"]
+    tier_rows = []
+    for t in tier_order:
+        items = tier_buckets.get(t)
+        if not items:
+            continue
+        errs = sorted(x[5] for x in items)
+        biases = [x[4] for x in items]
+        split_exact_cnt = sum(1 for x in items if x[3] == "section_split_exact" and x[2] == "extrapolated")
+        n = len(items)
+        t_med = errs[n // 2] if n % 2 == 1 else (errs[n // 2 - 1] + errs[n // 2]) / 2.0
+        t_mean = sum(errs) / n
+        t_bias = sum(biases) / n
+        t_w15 = sum(1 for e in errs if e <= 15.0) / n * 100.0
+        if t == "1,000~2,999건" and split_exact_cnt > 0:
+            eval_note = "신규 1/25 방식 우위 (10일 분할 전수 집계 vs 기존 추정치)"
+        elif t_med <= 10.0:
+            eval_note = "두 방식 매우 유사 (중앙 오차 10% 이하)"
+        elif t_med <= 20.0:
+            eval_note = "실무 대체 가능 수준 (중앙 오차 20% 이하)"
+        else:
+            eval_note = "단기 표본 변동 구간 (추이 비교 권장)"
+        tier_rows.append(
+            {
+                "규모구간": t,
+                "비교건수": n,
+                "평균절대오차(%)": round(t_mean, 1),
+                "중앙절대오차(%)": round(t_med, 1),
+                "평균편차(%)": round(t_bias, 1),
+                "±15%이내(%)": round(t_w15, 1),
+                "판정": eval_note,
+            }
+        )
+
+    tier_df = pd.DataFrame(
+        tier_rows,
+        columns=["규모구간", "비교건수", "평균절대오차(%)", "중앙절대오차(%)", "평균편차(%)", "±15%이내(%)", "판정"],
+    )
+
+    return {
+        "total_rows": total_rows,
+        "valid_pairs": valid_pairs,
+        "unique_keywords": unique_keywords,
+        "ncp_fail_count": ncp_fail,
+        "web_fail_count": web_fail,
+        "mean_abs_err_pct": round(mean_err, 1) if mean_err is not None else None,
+        "median_abs_err_pct": round(med_err, 1) if med_err is not None else None,
+        "mean_signed_bias_pct": round(mean_bias, 1) if mean_bias is not None else None,
+        "within_10pct_rate": round(w10, 1) if w10 is not None else None,
+        "within_20pct_rate": round(w20, 1) if w20 is not None else None,
+        "tier_df": tier_df,
+    }
+
+
+def clear_blog_volume_benchmarks(db_path: str = DEFAULT_DB_PATH) -> None:
+    _ensure_db(db_path)
+    with _db_conn(db_path) as conn:
+        conn.execute("DELETE FROM blog_volume_benchmarks")
+        conn.commit()

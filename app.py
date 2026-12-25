@@ -58,13 +58,17 @@ from services.google_serper import (
     test_serper_connection,
 )
 from services.history_store import (
+    clear_blog_volume_benchmarks,
     delete_history_entry,
     export_history_json,
+    get_blog_volume_benchmark_summary,
     get_history_detail,
     get_history_stats,
     import_history_json,
+    list_blog_volume_benchmarks,
     list_history,
     prune_history,
+    save_blog_volume_benchmark,
     save_history_entry,
 )
 from services.keyword_scoring import (
@@ -82,6 +86,7 @@ from services.naver_batch import (
 )
 from services.naver_blog_activity import (
     analyze_top_blog_freshness,
+    compare_30d_blog_volumes,
     estimate_30d_blog_volume,
 )
 from services.naver_cafe_activity import analyze_naver_cafe_activity
@@ -287,6 +292,39 @@ def _cached_blog_30d_volume(
     )
 
 
+@st.cache_data(ttl="10m", max_entries=256, show_spinner=False)
+def _cached_blog_30d_compare(
+    keyword: str,
+    endpoint_url: str,
+    _client_id: str,
+    _client_secret: str,
+    mode: str = "compare",
+) -> dict:
+    return compare_30d_blog_volumes(
+        keyword=keyword,
+        client_id=_client_id,
+        client_secret=_client_secret,
+        endpoint_url=endpoint_url,
+        mode=mode,
+    )
+
+
+@st.cache_data(ttl="10m", max_entries=64, show_spinner=False)
+def _cached_blog_freshness(
+    keyword: str,
+    endpoint_url: str,
+    _client_id: str,
+    _client_secret: str,
+) -> dict:
+    return analyze_top_blog_freshness(
+        keyword=keyword,
+        top_n=10,
+        client_id=_client_id,
+        client_secret=_client_secret,
+        endpoint_url=endpoint_url,
+    )
+
+
 @st.cache_data(ttl="10m", max_entries=64, show_spinner=False)
 def _cached_blog_activity(
     keyword: str,
@@ -300,12 +338,11 @@ def _cached_blog_activity(
         _client_id=_client_id,
         _client_secret=_client_secret,
     )
-    fresh_info = analyze_top_blog_freshness(
+    fresh_info = _cached_blog_freshness(
         keyword=keyword,
-        top_n=10,
-        client_id=_client_id,
-        client_secret=_client_secret,
         endpoint_url=endpoint_url,
+        _client_id=_client_id,
+        _client_secret=_client_secret,
     )
     return vol_info, fresh_info
 
@@ -542,6 +579,30 @@ with st.sidebar:
                 )
                 st.caption("오른쪽 위 **복사 아이콘(📋)** 클릭 후 Streamlit Cloud `Settings → Secrets`에 `Ctrl+V` → `Save` 하세요.")
                 st.code("\n".join(toml_lines), language="toml")
+
+    with st.expander("1/25 네이버 API 변경 대응", icon=":material/compare_arrows:", expanded=False):
+        blog_vol_mode_label = st.radio(
+            "블로그 30일 발행량 측정 방식",
+            [
+                "동시 비교 (기존 NCP + 1/25 대응)",
+                "1/25 대응 방식 단독 (웹 기간분할)",
+                "기존 NCP API 단독",
+            ],
+            index=0,
+            key="blog_vol_engine_mode",
+            help="2027-01-25 네이버 검색 API 변경(sort=date 폐지·total 200 상한)에 대비해 두 방식을 동시 측정하고 정확도를 자동 누적 집계합니다.",
+        )
+        _blog_mode_map = {
+            "동시 비교 (기존 NCP + 1/25 대응)": "compare",
+            "1/25 대응 방식 단독 (웹 기간분할)": "web_only",
+            "기존 NCP API 단독": "ncp_only",
+        }
+        blog_vol_mode = _blog_mode_map[blog_vol_mode_label]
+        st.caption(
+            "동시 비교 모드에서는 조회할 때마다 **기존 NCP vs 1/25 대응 방식** 수치가 자동 저장되며, "
+            "**「1/25 비교 집계」** 탭에서 구간별 정확도를 누적 확인할 수 있습니다. "
+            "(1/25 이후 기존 API가 오류를 반환하면 자동으로 1/25 대응 방식으로 전환됩니다.)"
+        )
 
     with st.expander("API 연결 테스트", icon=":material/network_check:", expanded=False):
         if st.button(
@@ -1626,12 +1687,13 @@ def render_google_autocomplete_section(google_keyword: str) -> None:
 # --- 메인 화면 ---
 st.title("키워드 분석 대시보드", icon=":material/analytics:")
 
-tab_naver, tab_batch, tab_google, tab_history = st.tabs(
+tab_naver, tab_batch, tab_google, tab_history, tab_bench = st.tabs(
     [
         ":material/search: 네이버 키워드 분석",
         ":material/playlist_play: 다중 키워드 일괄 분석",
         ":material/language: 구글 키워드 분석 · 비교",
         ":material/history: 조사 기록 · 로그",
+        ":material/compare_arrows: 1/25 비교 집계",
     ]
 )
 
@@ -1735,18 +1797,27 @@ with tab_naver:
                 target_df = pd.concat([exact_df, other_df], ignore_index=True)
                 doc_counts: list[int | None] = []
                 est_30d_list: list[int | None] = []
+                web_30d_list: list[int | None] = []
+                diff_pct_list: list[float | None] = []
                 monthly_sats: list[float | None] = []
                 cum_sats: list[float | None] = []
                 vol_methods: list[str] = []
                 vol_rels: list[str] = []
                 grades: list[str] = []
+                main_vol_bundle: dict | None = None
                 method_label_map = {
                     "exact": "정확",
                     "binary_exact": "정확",
                     "extrapolated": "추정",
+                    "section_exact": "정확(1/25)",
+                    "section_split_exact": "분할정확(1/25)",
+                    "section_3d_extrapolated": "3일추정(1/25)",
+                    "section_1d_extrapolated": "1일추정(1/25)",
+                    "web_tab_exact": "웹정확(1/25)",
+                    "web_tab_extrapolated": "웹추정(1/25)",
                     "capped_high": "초고발행(3만+)",
                 }
-                progress = st.progress(0, text="연관 키워드 월간 블로그 발행량 · 문서수 수집 중...")
+                progress = st.progress(0, text="연관 키워드 월간 블로그 발행량(기존+1/25대응) · 문서수 수집 중...")
 
                 total_rows = len(target_df)
                 for idx, row in target_df.iterrows():
@@ -1772,20 +1843,39 @@ with tab_naver:
                             if attempt == 0:
                                 time.sleep(0.25)
 
-                    # 2) 최근 30일 월간 블로그 발행량 (캐시 활용 + 1회 자동 재시도)
-                    vol_30d: dict | None = None
+                    # 2) 최근 30일 월간 블로그 발행량 (기존 NCP + 1/25 대응 동시 비교 또는 선택 모드)
+                    vol_bundle: dict | None = None
                     for attempt in range(2):
                         try:
-                            vol_30d = _cached_blog_30d_volume(
+                            vol_bundle = _cached_blog_30d_compare(
                                 query_kw,
                                 ncp_blog_url,
                                 ncp_client_id,
                                 ncp_client_secret,
+                                blog_vol_mode,
                             )
                             break
                         except Exception:
                             if attempt == 0:
                                 time.sleep(0.25)
+
+                    if idx == 0:
+                        main_vol_bundle = vol_bundle
+
+                    vol_30d = vol_bundle.get("primary") if vol_bundle else None
+                    cmp_info = vol_bundle.get("comparison") if vol_bundle else None
+                    if cmp_info and blog_vol_mode == "compare":
+                        try:
+                            save_blog_volume_benchmark(
+                                cmp_info,
+                                source_context="detail" if idx == 0 else "related",
+                                ncp_reliability=(vol_bundle.get("ncp") or {}).get("reliability_label"),
+                                web_reliability=(vol_bundle.get("web") or {}).get("reliability_label"),
+                                ncp_error=vol_bundle.get("ncp_error"),
+                                web_error=vol_bundle.get("web_error"),
+                            )
+                        except Exception:
+                            pass
 
                     if doc_cnt is None and vol_30d is not None and vol_30d.get("total_docs") is not None:
                         doc_cnt = int(vol_30d["total_docs"])
@@ -1806,6 +1896,9 @@ with tab_naver:
                         est_30d_val = None
                         vol_methods.append("API오류")
                         vol_rels.append("조회 실패")
+
+                    web_30d_list.append(cmp_info.get("web_30d") if cmp_info else None)
+                    diff_pct_list.append(cmp_info.get("diff_pct") if cmp_info else None)
 
                     m_sat = (
                         round(est_30d_val / max(total_search, 1), 2)
@@ -1837,6 +1930,9 @@ with tab_naver:
                 progress.empty()
 
                 target_df["최근30일발행량"] = est_30d_list
+                if blog_vol_mode == "compare":
+                    target_df["1/25대응_30일발행량"] = web_30d_list
+                    target_df["방식차이(%)"] = diff_pct_list
                 target_df["월간발행포화도"] = monthly_sats
                 target_df["블로그문서수"] = doc_counts
                 target_df["누적포화도"] = cum_sats
@@ -1850,6 +1946,8 @@ with tab_naver:
                     "모바일검색량",
                     "총검색량",
                     "최근30일발행량",
+                    "1/25대응_30일발행량",
+                    "방식차이(%)",
                     "월간발행포화도",
                     "블로그문서수",
                     "누적포화도",
@@ -1871,6 +1969,7 @@ with tab_naver:
                     "keyword": keyword.strip(),
                     "clean_input": clean_input,
                     "main_row": main_row_dict,
+                    "main_vol_bundle": main_vol_bundle,
                     "target_df": target_df,
                     "all_related_df": all_related_df,
                 }
@@ -1920,9 +2019,20 @@ with tab_naver:
             cafe_info = analysis.get("restored_cafe_info")
             serp_info = analysis.get("restored_serp_info")
         else:
+            vol_bundle = analysis.get("main_vol_bundle")
             try:
                 with st.spinner("최근 30일 블로그 발행량 및 상위 노출 최신성 조회 중..."):
-                    vol_info, fresh_info = _cached_blog_activity(
+                    if vol_bundle is None:
+                        vol_bundle = _cached_blog_30d_compare(
+                            analysis["keyword"],
+                            ncp_blog_url,
+                            ncp_client_id,
+                            ncp_client_secret,
+                            blog_vol_mode,
+                        )
+                        analysis["main_vol_bundle"] = vol_bundle
+                    vol_info = vol_bundle.get("primary") if vol_bundle else None
+                    fresh_info = _cached_blog_freshness(
                         analysis["keyword"],
                         ncp_blog_url,
                         ncp_client_id,
@@ -2163,6 +2273,28 @@ with tab_naver:
                 f"{vol_info['reliability_detail']}"
             )
 
+        active_bundle = analysis.get("main_vol_bundle")
+        if active_bundle and isinstance(active_bundle.get("comparison"), dict):
+            cmp_d = active_bundle["comparison"]
+            if cmp_d.get("ncp_30d") is not None or cmp_d.get("web_30d") is not None:
+                with st.container(border=True):
+                    st.markdown("**:material/compare_arrows: 1/25 네이버 API 변경 대비 동시 비교 (기존 NCP vs 1/25 대응 방식)**")
+                    cc1, cc2, cc3 = st.columns(3)
+                    ncp_v_txt = f"{cmp_d['ncp_30d']:,}건" if cmp_d.get("ncp_30d") is not None else "오류/미조회"
+                    web_v_txt = f"{cmp_d['web_30d']:,}건" if cmp_d.get("web_30d") is not None else "오류/미조회"
+                    ncp_sub = (active_bundle.get("ncp") or {}).get("reliability_label") or (active_bundle.get("ncp_error") or "-")[:35]
+                    web_sub = (active_bundle.get("web") or {}).get("reliability_label") or (active_bundle.get("web_error") or "-")[:35]
+                    cc1.metric("기존 NCP 공식 API (~1/25)", ncp_v_txt, ncp_sub, delta_color="off")
+                    cc2.metric("신규 1/25 대응 방식 (웹 기간분할)", web_v_txt, web_sub, delta_color="off")
+                    if cmp_d.get("diff_abs") is not None and cmp_d.get("diff_pct") is not None:
+                        diff_txt = f"{cmp_d['diff_abs']:+,}건 ({cmp_d['diff_pct']:+.1f}%)"
+                    else:
+                        diff_txt = "-"
+                    cc3.metric("두 방식 차이", diff_txt, cmp_d.get("status_note") or "-", delta_color="off")
+                    st.caption(
+                        "비교 결과는 SQLite에 자동 누적되며, 상단 **「1/25 비교 집계」** 탭에서 전체·구간별 오차율 통계를 확인할 수 있습니다."
+                    )
+
         render_blog_cafe_comparison_card(
             main_keyword=analysis["keyword"],
             monthly_search_vol=monthly_search_vol,
@@ -2241,6 +2373,8 @@ with tab_naver:
                 for c in [
                     "키워드",
                     "최근30일발행량",
+                    "1/25대응_30일발행량",
+                    "방식차이(%)",
                     "월간발행포화도",
                     "블로그문서수",
                     "누적포화도",
@@ -2287,7 +2421,11 @@ with tab_naver:
                     "총검색량": st.column_config.NumberColumn(format="%d"),
                 }
                 if "최근30일발행량" in display_rel_df.columns:
-                    rel_col_cfg["최근30일발행량"] = st.column_config.NumberColumn("월간블로그발행량(30일)", format="%d")
+                    rel_col_cfg["최근30일발행량"] = st.column_config.NumberColumn("월간발행(기준)", format="%d")
+                if "1/25대응_30일발행량" in display_rel_df.columns:
+                    rel_col_cfg["1/25대응_30일발행량"] = st.column_config.NumberColumn("1/25대응(30일)", format="%d")
+                if "방식차이(%)" in display_rel_df.columns:
+                    rel_col_cfg["방식차이(%)"] = st.column_config.NumberColumn("방식차이(%)", format="%+.1f%%")
                 if "월간발행포화도" in display_rel_df.columns:
                     rel_col_cfg["월간발행포화도"] = st.column_config.NumberColumn(format="%.2f")
                 if "블로그문서수" in display_rel_df.columns:
@@ -3264,7 +3402,11 @@ with tab_history:
                                 "포화도": st.column_config.NumberColumn(format="%.2f"),
                             }
                             if "최근30일발행량" in h_tdf.columns:
-                                hist_rel_cfg["최근30일발행량"] = st.column_config.NumberColumn("월간블로그발행량(30일)", format="%d")
+                                hist_rel_cfg["최근30일발행량"] = st.column_config.NumberColumn("월간발행(기준)", format="%d")
+                            if "1/25대응_30일발행량" in h_tdf.columns:
+                                hist_rel_cfg["1/25대응_30일발행량"] = st.column_config.NumberColumn("1/25대응(30일)", format="%d")
+                            if "방식차이(%)" in h_tdf.columns:
+                                hist_rel_cfg["방식차이(%)"] = st.column_config.NumberColumn("방식차이(%)", format="%+.1f%%")
                             if "월간발행포화도" in h_tdf.columns:
                                 hist_rel_cfg["월간발행포화도"] = st.column_config.NumberColumn(format="%.2f")
                             if "누적포화도" in h_tdf.columns:
@@ -3498,3 +3640,136 @@ with tab_history:
                     st.rerun()
                 except Exception as exc:
                     st.error(f"백업 파일 복원 오류: {exc}")
+
+with tab_bench:
+    st.subheader("1/25 네이버 API 변경 대비 비교 집계 (기존 NCP vs 1/25 대응 방식)", icon=":material/compare_arrows:")
+    st.caption(
+        "사이드바에서 **「동시 비교」** 모드가 켜진 상태로 키워드를 조회할 때마다 기존 NCP 공식 API(`sort=date`)와 "
+        "1/25 대응 방식(`section.blog.naver.com` 기간 분할 + 웹 블로그탭 폴백)의 30일 블로그 발행량이 자동 저장·집계됩니다."
+    )
+
+    b_sum = get_blog_volume_benchmark_summary()
+    bs1, bs2, bs3, bs4 = st.columns(4)
+    bs1.metric(
+        "누적 비교 표본",
+        f"{b_sum['valid_pairs']:,}건",
+        f"고유 키워드 {b_sum['unique_keywords']:,}개 · 총 {b_sum['total_rows']:,}건",
+        delta_color="off",
+        border=True,
+        height="stretch",
+    )
+    bs2.metric(
+        "중앙 절대 오차율",
+        f"{b_sum['median_abs_err_pct']:.1f}%" if b_sum["median_abs_err_pct"] is not None else "-",
+        f"평균 절대 오차 {b_sum['mean_abs_err_pct']:.1f}%" if b_sum["mean_abs_err_pct"] is not None else "표본 없음",
+        delta_color="off",
+        border=True,
+        height="stretch",
+    )
+    bs3.metric(
+        "±20% 이내 일치율",
+        f"{b_sum['within_20pct_rate']:.1f}%" if b_sum["within_20pct_rate"] is not None else "-",
+        f"±10% 이내 {b_sum['within_10pct_rate']:.1f}%" if b_sum["within_10pct_rate"] is not None else "표본 없음",
+        delta_color="off",
+        border=True,
+        height="stretch",
+    )
+    bs4.metric(
+        "평균 편차 (신규-기존)",
+        f"{b_sum['mean_signed_bias_pct']:+.1f}%" if b_sum["mean_signed_bias_pct"] is not None else "-",
+        f"실패 건수: NCP {b_sum['ncp_fail_count']} · 신규 {b_sum['web_fail_count']}",
+        delta_color="off",
+        border=True,
+        height="stretch",
+    )
+
+    if not b_sum["tier_df"].empty:
+        with st.container(border=True):
+            st.markdown("**규모 구간별 정확도 비교 요약**")
+            st.dataframe(
+                b_sum["tier_df"],
+                hide_index=True,
+                alt="월간 블로그 발행량 규모 구간별 기존 NCP 대비 1/25 대응 방식 정확도 요약 표",
+                column_config={
+                    "비교건수": st.column_config.NumberColumn(format="%d"),
+                    "평균절대오차(%)": st.column_config.NumberColumn(format="%.1f%%"),
+                    "중앙절대오차(%)": st.column_config.NumberColumn(format="%.1f%%"),
+                    "평균편차(%)": st.column_config.NumberColumn(format="%+.1f%%"),
+                    "±15%이내(%)": st.column_config.NumberColumn(format="%.1f%%"),
+                },
+            )
+            st.caption(
+                "참고: **1,000~2,999건 구간**은 기존 NCP API가 1,000건 상한 때문에 추정치로 계산하는 반면, "
+                "신규 1/25 대응 방식은 10일씩 3구간으로 나누어 전수 합산(`section_split_exact`)하므로 오히려 신규 방식이 더 정확합니다."
+            )
+
+    with st.container(border=True):
+        bf1, bf2, bf3 = st.columns([2, 1.3, 1.2], vertical_alignment="bottom")
+        with bf1:
+            bench_search = st.text_input(
+                "키워드 검색",
+                placeholder="예: 홈캠, 가습기",
+                key="bench_search_input",
+            )
+        with bf2:
+            bench_tier = st.selectbox(
+                "규모 구간 필터",
+                ["전체", "100건 미만", "100~999건", "1,000~2,999건", "3,000~9,999건", "10,000건+"],
+                key="bench_tier_select",
+            )
+        with bf3:
+            bench_limit = st.number_input(
+                "최대 표시 건수",
+                min_value=20,
+                max_value=1000,
+                value=200,
+                step=50,
+                key="bench_limit_input",
+            )
+
+        bench_df = list_blog_volume_benchmarks(
+            limit=int(bench_limit),
+            search_text=bench_search,
+            tier=bench_tier,
+        )
+        if bench_df.empty:
+            st.info(
+                "아직 누적된 비교 기록이 없습니다. **「네이버 키워드 분석」** 탭에서 키워드를 조회하면 "
+                "기존 NCP 방식과 1/25 대응 방식의 수치가 자동으로 나란히 기록됩니다.",
+                icon=":material/info:",
+            )
+        else:
+            st.caption(f"표시 중: **{len(bench_df):,}건**")
+            st.dataframe(
+                bench_df,
+                hide_index=True,
+                alt="키워드별 기존 NCP 대 신규 1/25 대응 방식 30일 블로그 발행량 비교 로그",
+                column_config={
+                    "ID": st.column_config.NumberColumn(format="%d"),
+                    "기존NCP_30일": st.column_config.NumberColumn(format="%d"),
+                    "신규1/25_30일": st.column_config.NumberColumn(format="%d"),
+                    "차이(건)": st.column_config.NumberColumn(format="%+d"),
+                    "차이(%)": st.column_config.NumberColumn(format="%+.1f%%"),
+                    "절대오차(%)": st.column_config.NumberColumn(format="%.1f%%"),
+                },
+            )
+            bd1, bd2 = st.columns([2, 1])
+            with bd1:
+                st.download_button(
+                    label="비교 집계 전체 CSV 다운로드",
+                    data=bench_df.to_csv(index=False).encode("utf-8-sig"),
+                    file_name="blog_volume_1_25_benchmark.csv",
+                    mime="text/csv",
+                    icon=":material/download:",
+                    key="bench_csv_dl",
+                )
+            with bd2:
+                if st.button(
+                    "비교 집계 로그 초기화",
+                    icon=":material/delete_sweep:",
+                    width="stretch",
+                    key="bench_clear_btn",
+                ):
+                    clear_blog_volume_benchmarks()
+                    st.toast("비교 집계 로그를 초기화했습니다.", icon=":material/check_circle:")
+                    st.rerun()

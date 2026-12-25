@@ -25,6 +25,7 @@ from services.history_store import (
     get_history_stats,
     list_history,
     make_cache_key,
+    save_blog_volume_benchmark,
     save_history_entry,
     set_cached_analysis,
 )
@@ -38,7 +39,11 @@ from services.keyword_scoring import (
 )
 from services.naver_ad import get_keyword_volumes_with_meta, get_related_keywords
 from services.naver_autocomplete import collect_autocomplete_keywords
-from services.naver_blog_activity import analyze_top_blog_freshness, estimate_30d_blog_volume
+from services.naver_blog_activity import (
+    analyze_top_blog_freshness,
+    estimate_30d_blog_volume,
+    estimate_30d_blog_volume_web,
+)
 from services.naver_cafe_activity import analyze_naver_cafe_activity
 from services.naver_datalab import (
     DEVICE_MAP,
@@ -874,13 +879,17 @@ def run_detail_analysis(
 
     # 2. Blog 30d volume + cumulative doc count + Top-10 blog freshness
     vol_info: dict | None = None
+    web_vol_info: dict | None = None
+    web_vol_error: str | None = None
+    blog_30d_comparison: dict | None = None
     fresh_info: dict | None = None
     blog_total: int | None = None
 
     try:
         vol_info = _retry_call(estimate_30d_blog_volume, clean_kw, retries=1)
         calls["ncp_blog"] += int(vol_info.get("api_calls", 1))
-        blog_total = int(vol_info.get("total_docs", 0))
+        if vol_info.get("total_docs") is not None:
+            blog_total = int(vol_info["total_docs"])
     except Exception as exc:
         partial_errors.append(f"블로그 30일 발행량 오류: {exc}")
         try:
@@ -888,6 +897,66 @@ def run_detail_analysis(
             calls["ncp_blog"] += 1
         except Exception as exc2:
             partial_errors.append(f"블로그 누적 문서수 오류: {exc2}")
+
+    # Shadow benchmark: also measure post-2027-01-25 web blog 30d volume (non-fatal)
+    if vol_info is None or vol_info.get("source") != "section_blog":
+        try:
+            web_vol_info = estimate_30d_blog_volume_web(clean_kw)
+        except Exception as exc:
+            web_vol_error = str(exc)
+    else:
+        web_vol_info = vol_info
+
+    ncp_30d_val = (
+        int(vol_info["estimated_30d"])
+        if (vol_info is not None and vol_info.get("source", "ncp_api") == "ncp_api")
+        else None
+    )
+    web_30d_val = int(web_vol_info["estimated_30d"]) if web_vol_info is not None else None
+    if ncp_30d_val is not None or web_30d_val is not None:
+        diff_abs = (web_30d_val - ncp_30d_val) if (ncp_30d_val is not None and web_30d_val is not None) else None
+        diff_pct = (
+            (0.0 if ncp_30d_val == 0 and web_30d_val == 0 else round(diff_abs / ncp_30d_val * 100.0, 2))
+            if (diff_abs is not None and ncp_30d_val is not None and (ncp_30d_val > 0 or web_30d_val == 0))
+            else None
+        )
+        ref_v = ncp_30d_val if ncp_30d_val is not None else web_30d_val
+        tier = (
+            "100건 미만" if ref_v < 100
+            else "100~999건" if ref_v < 1000
+            else "1,000~2,999건" if ref_v < 3000
+            else "3,000~9,999건" if ref_v < 10000
+            else "10,000건+"
+        )
+        blog_30d_comparison = {
+            "keyword": clean_kw,
+            "ncp_30d": ncp_30d_val,
+            "web_30d": web_30d_val,
+            "ncp_method": vol_info.get("method") if (vol_info and vol_info.get("source", "ncp_api") == "ncp_api") else None,
+            "web_method": web_vol_info.get("method") if web_vol_info else None,
+            "web_source": web_vol_info.get("source") if web_vol_info else None,
+            "ncp_total_docs": blog_total,
+            "web_total_docs": web_vol_info.get("total_docs") if web_vol_info else None,
+            "web_total_capped": bool(web_vol_info.get("total_docs_capped", False)) if web_vol_info else False,
+            "diff_abs": diff_abs,
+            "diff_pct": diff_pct,
+            "abs_err_pct": round(abs(diff_pct), 2) if diff_pct is not None else None,
+            "volume_tier": tier,
+            "both_ok": ncp_30d_val is not None and web_30d_val is not None,
+            "status_note": "CLI 동시 비교 측정",
+        }
+        if save_history and (ncp_30d_val is not None and web_30d_val is not None):
+            try:
+                save_blog_volume_benchmark(
+                    blog_30d_comparison,
+                    source_context="cli_detail",
+                    ncp_reliability=vol_info.get("reliability_label") if vol_info else None,
+                    web_reliability=web_vol_info.get("reliability_label") if web_vol_info else None,
+                    web_error=web_vol_error,
+                    db_path=db_path,
+                )
+            except Exception:
+                pass
 
     try:
         fresh_info = _retry_call(analyze_top_blog_freshness, clean_kw, top_n=10, retries=1)
@@ -1038,6 +1107,7 @@ def run_detail_analysis(
             "blog_30d_sample_days": vol_info.get("sample_days") if vol_info else None,
             "blog_30d_reliability": vol_info.get("reliability_label") if vol_info else None,
             "blog_30d_reliability_detail": vol_info.get("reliability_detail") if vol_info else None,
+            "blog_30d_comparison": blog_30d_comparison,
             "cafe_30d": cafe_30d,
             "cafe_30d_status": ("ok" if cafe_info else "api_error") if include_cafe else "not_requested",
             "cafe_30d_method": cafe_info.get("method") if cafe_info else None,
