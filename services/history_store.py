@@ -738,3 +738,217 @@ def clear_blog_volume_benchmarks(db_path: str = DEFAULT_DB_PATH) -> None:
     with _db_conn(db_path) as conn:
         conn.execute("DELETE FROM blog_volume_benchmarks")
         conn.commit()
+
+
+class SessionHistoryStore:
+    """In-memory per-browser-session history store for shared multi-user cloud deployments.
+
+    Prevents different users on the same Streamlit Cloud instance from seeing each other's
+    keyword history while keeping 100% JSON backup/restore compatibility with SQLite history.
+    """
+
+    def __init__(self) -> None:
+        self._records: list[dict[str, Any]] = []
+        self._next_id: int = 1
+
+    def save_entry(
+        self,
+        mode: str,
+        keyword: str,
+        monthly_search: int | None = None,
+        blog_30d: int | None = None,
+        cafe_30d: int | None = None,
+        doc_count: int | None = None,
+        saturation_pct: float | None = None,
+        cpc_usd: float | None = None,
+        grade: str = "-",
+        score: int | None = None,
+        verdict: str = "",
+        payload: dict | None = None,
+        searched_at: str | None = None,
+    ) -> int:
+        ts = searched_at or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        payload_str = json.dumps(_serialize_obj(payload or {}), ensure_ascii=False)
+        rec_id = self._next_id
+        self._next_id += 1
+        self._records.append(
+            {
+                "id": rec_id,
+                "searched_at": ts,
+                "mode": mode,
+                "keyword": keyword.strip(),
+                "monthly_search": monthly_search,
+                "blog_30d": blog_30d,
+                "cafe_30d": cafe_30d,
+                "doc_count": doc_count,
+                "saturation_pct": saturation_pct,
+                "cpc_usd": cpc_usd,
+                "grade": grade,
+                "score": score,
+                "verdict": verdict,
+                "payload_json": payload_str,
+            }
+        )
+        return rec_id
+
+    def list_entries(
+        self,
+        days: int | None = 30,
+        mode: str = "all",
+        search_text: str | None = None,
+        limit: int = 500,
+    ) -> pd.DataFrame:
+        cutoff = (
+            (datetime.now() - timedelta(days=int(days))).strftime("%Y-%m-%d %H:%M:%S")
+            if (days is not None and days > 0)
+            else None
+        )
+        kw_q = (search_text or "").strip().lower()
+        mode_label_map = {"naver": "네이버", "google": "구글", "batch": "일괄분석"}
+
+        filtered = []
+        for r in self._records:
+            if cutoff and r["searched_at"] < cutoff:
+                continue
+            if mode and mode != "all" and r["mode"] != mode:
+                continue
+            if kw_q and kw_q not in r["keyword"].lower():
+                continue
+            filtered.append(r)
+
+        filtered.sort(key=lambda x: (x["searched_at"], x["id"]), reverse=True)
+        filtered = filtered[: int(limit)]
+
+        rows = [
+            {
+                "ID": int(r["id"]),
+                "조사일시": str(r["searched_at"]),
+                "구분": mode_label_map.get(str(r["mode"]), str(r["mode"])),
+                "키워드": str(r["keyword"]),
+                "월간검색량": r["monthly_search"],
+                "블로그30일": r["blog_30d"],
+                "카페30일": r["cafe_30d"],
+                "누적문서수": r["doc_count"],
+                "포화도(%)": r["saturation_pct"],
+                "CPC($)": r["cpc_usd"],
+                "등급": str(r["grade"] or "-"),
+                "점수": r["score"],
+                "한줄판정": str(r["verdict"] or ""),
+            }
+            for r in filtered
+        ]
+        cols = [
+            "ID", "조사일시", "구분", "키워드", "월간검색량", "블로그30일",
+            "카페30일", "누적문서수", "포화도(%)", "CPC($)", "등급", "점수", "한줄판정",
+        ]
+        return pd.DataFrame(rows, columns=cols)
+
+    def get_detail(self, record_id: int) -> dict | None:
+        for r in self._records:
+            if int(r["id"]) == int(record_id):
+                try:
+                    raw_payload = json.loads(r["payload_json"]) if r["payload_json"] else {}
+                    payload = _deserialize_obj(raw_payload)
+                except Exception:
+                    payload = {}
+                return {
+                    "id": int(r["id"]),
+                    "searched_at": str(r["searched_at"]),
+                    "mode": str(r["mode"]),
+                    "keyword": str(r["keyword"]),
+                    "monthly_search": r["monthly_search"],
+                    "blog_30d": r["blog_30d"],
+                    "cafe_30d": r["cafe_30d"],
+                    "doc_count": r["doc_count"],
+                    "saturation_pct": r["saturation_pct"],
+                    "cpc_usd": r["cpc_usd"],
+                    "grade": str(r["grade"] or "-"),
+                    "score": r["score"],
+                    "verdict": str(r["verdict"] or ""),
+                    "payload": payload,
+                }
+        return None
+
+    def delete_entry(self, record_id: int) -> None:
+        self._records = [r for r in self._records if int(r["id"]) != int(record_id)]
+
+    def prune_entries(self, older_than_days: int = 30) -> int:
+        cutoff = (datetime.now() - timedelta(days=int(older_than_days))).strftime("%Y-%m-%d %H:%M:%S")
+        before = len(self._records)
+        self._records = [r for r in self._records if r["searched_at"] >= cutoff]
+        return before - len(self._records)
+
+    def get_stats(self) -> dict:
+        total = len(self._records)
+        uniq_kw = len({r["keyword"] for r in self._records})
+        oldest = min((r["searched_at"] for r in self._records), default="-")
+        naver_c = sum(1 for r in self._records if r["mode"] == "naver")
+        google_c = sum(1 for r in self._records if r["mode"] == "google")
+        batch_c = sum(1 for r in self._records if r["mode"] == "batch")
+        raw_bytes = sum(len(str(r.get("payload_json") or "").encode("utf-8")) for r in self._records)
+        return {
+            "total": total,
+            "unique_keywords": uniq_kw,
+            "naver": naver_c,
+            "google": google_c,
+            "batch": batch_c,
+            "oldest_at": oldest,
+            "size_kb": round(raw_bytes / 1024.0, 1),
+        }
+
+    def export_json(self) -> bytes:
+        items = [
+            {
+                "searched_at": r["searched_at"],
+                "mode": r["mode"],
+                "keyword": r["keyword"],
+                "monthly_search": r["monthly_search"],
+                "blog_30d": r["blog_30d"],
+                "cafe_30d": r["cafe_30d"],
+                "doc_count": r["doc_count"],
+                "saturation_pct": r["saturation_pct"],
+                "cpc_usd": r["cpc_usd"],
+                "grade": r["grade"],
+                "score": r["score"],
+                "verdict": r["verdict"],
+                "payload": json.loads(r["payload_json"]) if r["payload_json"] else {},
+            }
+            for r in sorted(self._records, key=lambda x: (x["searched_at"], x["id"]))
+        ]
+        doc = {"exported_at": datetime.now().isoformat(), "count": len(items), "records": items}
+        return json.dumps(doc, ensure_ascii=False, indent=2).encode("utf-8")
+
+    def import_json(self, raw_bytes: bytes) -> int:
+        doc = json.loads(raw_bytes.decode("utf-8"))
+        records = doc.get("records", []) if isinstance(doc, dict) else []
+        existing_keys = {(r["searched_at"], r["mode"], r["keyword"]) for r in self._records}
+        inserted = 0
+        for rec in records:
+            ts = str(rec.get("searched_at") or "")
+            mode = str(rec.get("mode") or "")
+            kw = str(rec.get("keyword") or "")
+            if not (ts and mode and kw) or (ts, mode, kw) in existing_keys:
+                continue
+            existing_keys.add((ts, mode, kw))
+            rec_id = self._next_id
+            self._next_id += 1
+            self._records.append(
+                {
+                    "id": rec_id,
+                    "searched_at": ts,
+                    "mode": mode,
+                    "keyword": kw,
+                    "monthly_search": rec.get("monthly_search"),
+                    "blog_30d": rec.get("blog_30d"),
+                    "cafe_30d": rec.get("cafe_30d"),
+                    "doc_count": rec.get("doc_count"),
+                    "saturation_pct": rec.get("saturation_pct"),
+                    "cpc_usd": rec.get("cpc_usd"),
+                    "grade": str(rec.get("grade") or "-"),
+                    "score": rec.get("score"),
+                    "verdict": str(rec.get("verdict") or ""),
+                    "payload_json": json.dumps(rec.get("payload") or {}, ensure_ascii=False),
+                }
+            )
+            inserted += 1
+        return inserted

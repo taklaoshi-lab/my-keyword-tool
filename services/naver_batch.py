@@ -42,6 +42,7 @@ def analyze_keywords_batch(
     endpoint_url: str | None = None,
     delay: float = 0.08,
     progress_callback: Callable[[int, int, str], None] | None = None,
+    blog_30d_engine: str = "ncp_auto",
 ) -> pd.DataFrame:
     """Batch-analyze multiple keywords with explicit data-status and reliability tracking."""
     clean_kws = [kw.strip() for kw in keywords if kw and kw.strip()]
@@ -65,6 +66,12 @@ def analyze_keywords_batch(
         "exact": "정확",
         "binary_exact": "정확",
         "extrapolated": "추정",
+        "section_exact": "정확(1/25)",
+        "section_split_exact": "분할정확(1/25)",
+        "section_3d_extrapolated": "3일추정(1/25)",
+        "section_1d_extrapolated": "1일추정(1/25)",
+        "web_tab_exact": "웹정확(1/25)",
+        "web_tab_extrapolated": "웹추정(1/25)",
         "capped_high": "초고발행(3만+)",
     }
 
@@ -137,6 +144,7 @@ def analyze_keywords_batch(
                         client_id=ncp_client_id,
                         client_secret=ncp_client_secret,
                         endpoint_url=endpoint_url,
+                        engine=blog_30d_engine,
                     )
                     break
                 except Exception:
